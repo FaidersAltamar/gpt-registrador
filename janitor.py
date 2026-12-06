@@ -33,7 +33,10 @@ import threading
 import time
 import datetime
 
-from app import DB_PATH, SESS_TXT
+# Rutas propias (evita import circular con app.py)
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
+DB_PATH = os.path.join(DATA_DIR, "registrador.db")
+SESS_TXT = os.path.join(DATA_DIR, "chatgpt_sessions.txt")
 
 # ------------------------------------------------------------------ config
 
