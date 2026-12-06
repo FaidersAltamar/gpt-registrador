@@ -25,6 +25,7 @@ import auto_worker
 import proxy_miner
 import janitor
 import chatgateway
+import openai_auth
 
 APP_TOKEN = os.environ.get("ADMIN_TOKEN", "reg_admin_DEFAULTCAMBIAME")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -205,104 +206,21 @@ def registrar_una(job_id):
 
 
 def _flujo_registro(email, refresh_token, client_id, proxy, proxy_crudo=None):
-    """refresh token -> signin -> OTP (Graph SIN proxy) -> validate -> session.
-
-    proxy: URL httpx (http://user:pass@ip:port) para auth.openai.com / chatgpt.
-    proxy_crudo: ip:port:user:pass para persistir en gw_sess.
-    """
-    # Graph / login.live directo (sin proxy): OTP fiable
-    graph = httpx.Client(timeout=30, follow_redirects=True, headers={"User-Agent": UA})
-    tok = graph.post("https://login.live.com/oauth20_token.srf",
-                     data={"client_id": client_id, "grant_type": "refresh_token",
-                           "refresh_token": refresh_token,
-                           "scope": "offline_access Mail.Read"})
-    if tok.status_code != 200:
-        return {"error": f"refresh_token invalido ({tok.status_code})"}
-    GH = {"Authorization": "Bearer " + tok.json()["access_token"]}
-
-    http = httpx.Client(proxy=proxy, timeout=45, follow_redirects=True,
-                        headers={"User-Agent": UA})
-
-    csrf = http.get("https://chatgpt.com/api/auth/csrf").json().get("csrfToken")
-    if not csrf:
-        return {"error": "sin csrf de chatgpt"}
-    au = http.post("https://chatgpt.com/api/auth/signin/openai",
-                   params={"prompt": "login", "screen_hint": "login_or_signup",
-                           "login_hint": email},
-                   data={"callbackUrl": "https://chatgpt.com/",
-                         "csrfToken": csrf, "json": "true"}).json().get("url")
-    if not au:
-        return {"error": "sin authorize url"}
-    http.get(au)
-    time.sleep(random.uniform(2, 4))
-
-    send = http.get("https://auth.openai.com/api/accounts/email-otp/send",
-                    headers={"Referer": "https://auth.openai.com/email-verification"})
-    if send.status_code >= 400:
-        return {"error": f"otp send {send.status_code}"}
-
-    trigger = time.time()
-    cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(trigger - 5))
-    otp = None
-    for _ in range(16):
-        time.sleep(5)
-        for fid in ("inbox", "junkemail"):
-            try:
-                msgs = graph.get(
-                    f"https://graph.microsoft.com/v1.0/me/mailFolders/{fid}/messages",
-                    params={"$top": 5, "$orderby": "receivedDateTime desc",
-                            "$filter": f"receivedDateTime ge {cutoff}",
-                            "$select": "subject,from,body"},
-                    headers=GH).json().get("value", [])
-            except Exception:
-                continue
-            for m in msgs:
-                de = m.get("from", {}).get("emailAddress", {}).get("address", "")
-                if "openai" in de.lower():
-                    cuerpo = re.sub(r"<[^>]+>", " ", str(m.get("body", {}).get("content", "")))
-                    mm = re.search(r"(^|[^0-9])([0-9]{6})([^0-9]|$)",
-                                   cuerpo + " " + (m.get("subject") or ""))
-                    if mm:
-                        otp = mm.group(2)
-            if otp:
-                break
-        if otp:
-            break
-    if not otp:
-        return {"error": "OTP no recibido"}
-
-    val = http.post("https://auth.openai.com/api/accounts/email-otp/validate",
-                    json={"code": otp},
-                    headers={"Accept": "application/json",
-                             "Referer": "https://auth.openai.com/email-verification"})
-    if val.status_code != 200:
-        return {"error": f"validate {val.status_code}"}
-
-    bd = f"{random.randint(1980, 2002)}-{random.randint(1, 12):02d}-{random.randint(1, 28):02d}"
-    nombre = f"{random.choice(['Alex','Sam','Jordan','Taylor','Casey'])} {random.choice(['Smith','Lee','Wong','Patel','Kim'])}"
-    cre = http.post("https://auth.openai.com/api/accounts/create_account",
-                    json={"name": nombre, "birthdate": bd},
-                    headers={"Accept": "application/json",
-                             "Content-Type": "application/json",
-                             "Origin": "https://auth.openai.com",
-                             "Referer": "https://auth.openai.com/about-you"})
-    if cre.status_code != 200:
-        return {"error": f"create_account {cre.status_code}: {cre.text[:120]}"}
-    cont = cre.json().get("continue_url", "")
-    if cont:
-        http.get(cont if cont.startswith("http") else "https://auth.openai.com" + cont)
-    time.sleep(2)
-
-    ses = http.get("https://chatgpt.com/api/auth/session").json()
-    at = ses.get("accessToken", "")
-    if not at:
-        return {"error": "sesion vacia"}
+    """Registro via curl_cffi (directo primero). Graph sin proxy."""
+    r = openai_auth.login_or_register(
+        email, refresh_token, client_id,
+        proxy_raw=proxy_crudo,
+        crear_cuenta=True,
+    )
+    if r.get("error"):
+        return r
     try:
         chatgateway.guardar_sesion_post_registro(
-            email, at, dict(http.cookies), proxy_crudo or proxy)
+            email, r["access_token"], r.get("cookies") or {},
+            r.get("proxy_raw") or proxy_crudo or "")
     except Exception as e:
         print(f"[registro] guardar_sesion fallo: {e}", flush=True)
-    return {"access_token": at, "detalle": nombre}
+    return {"access_token": r["access_token"], "detalle": r.get("detalle", "")}
 
 # ---------------------------------------------------------------- endpoints
 
@@ -417,6 +335,39 @@ def iniciar_job(body: dict, x_admin_token: Optional[str] = Header(None)):
     c.commit(); c.close()
     COLA.despertar()
     return {"job_id": jid, "cantidad": cantidad}
+
+
+@app.post("/accounts/recycle_errors")
+def recycle_errors(body: dict = None, x_admin_token: Optional[str] = Header(None)):
+    """Reencola cuentas error/en_proceso atascadas (p.ej. validate 403) a 'nueva'."""
+    chequear_token(x_admin_token)
+    body = body or {}
+    limit = int(body.get("limit", 50))
+    c = db()
+    n1 = c.execute(
+        "UPDATE cuentas SET estado='nueva', detalle='recycle en_proceso', intentos=0 "
+        "WHERE estado='en_proceso'"
+    ).rowcount
+    rows = c.execute(
+        "SELECT email FROM cuentas WHERE estado='error' AND ("
+        "detalle LIKE '%validate%' OR detalle LIKE '%OTP%' OR detalle LIKE '%otp%' "
+        "OR detalle LIKE '%403%' OR detalle LIKE '%csrf%' OR detalle LIKE '%authorize%'"
+        ") LIMIT ?",
+        (limit,),
+    ).fetchall()
+    n2 = 0
+    for r in rows:
+        c.execute(
+            "UPDATE cuentas SET estado='nueva', detalle='recycle error', intentos=0 "
+            "WHERE email=?",
+            (r["email"],),
+        )
+        n2 += 1
+    c.commit()
+    nueva = c.execute("SELECT COUNT(*) t FROM cuentas WHERE estado='nueva'").fetchone()["t"]
+    c.close()
+    COLA.despertar()
+    return {"recicladas": n1 + n2, "en_proceso": n1, "errores": n2, "total_nueva": nueva}
 
 
 @app.get("/status")

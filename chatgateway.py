@@ -29,6 +29,8 @@ try:
 except Exception:  # pragma: no cover
     cffi = None
 
+import openai_auth
+
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "registrador.db")
 SESS_DIR = os.path.join(DATA_DIR, "gw_sess")
@@ -388,12 +390,13 @@ class SesionWeb:
         }
 
     def probe_ok(self):
-        """Valida AT con /me. Sin proxy primero (AT basta); si falla, con proxy."""
+        """Valida AT con /me. Sin proxy primero; 401 = muerto definitivo."""
         original = self.proxy_raw or ""
         intents = [""]
         if original:
             intents.append(original)
         last_err = None
+        saw_401 = False
         for px in intents:
             try:
                 self.proxy_raw = px
@@ -406,10 +409,17 @@ class SesionWeb:
                 r = S.get("https://chatgpt.com/backend-api/me",
                           headers=self.headers_base(), timeout=25)
                 if r.status_code == 200:
-                    return True  # deja proxy_raw = px que funciono
+                    return True
+                if r.status_code == 401:
+                    saw_401 = True
+                    break
             except Exception as e:
                 last_err = e
         self.proxy_raw = original
+        if saw_401:
+            _log(f"probe {self.email}: AT 401 revocado")
+            self.at = ""
+            return False
         if last_err:
             _log(f"probe {self.email}: {last_err}")
         return False
@@ -572,13 +582,18 @@ def _candidatos_imagen(excluir=None, solo_calientes=True):
 
 
 def _sesion_para_imagen(excluir=None, allow_login=False):
-    """Solo sesiones YA calientes con cupo. No probea frias (evita CF 524)."""
+    """Solo sesiones YA calientes + /me vivo + cupo. No OTP en request (anti-524)."""
     for email in _candidatos_imagen(excluir, solo_calientes=True):
         with _mem_lock:
             s = _mem_sess.get(email)
-            if s and s.fresca() and _img_disponible(email):
-                return s
-    # disparar warm en background para la proxima
+        if not s or not s.fresca() or not _img_disponible(email):
+            continue
+        if not s.probe_ok():
+            _invalidar(email, "401 img precheck")
+            continue
+        with _mem_lock:
+            _mem_sess[email] = s
+        return s
     threading.Thread(target=lambda: warm_now(WARM_TARGET), daemon=True).start()
     if allow_login or ALLOW_COLD:
         email = _pick_account()
@@ -589,161 +604,60 @@ def _sesion_para_imagen(excluir=None, allow_login=False):
 # --------------------------------------------------------------- login OTP
 
 def login(email):
-    """OTP re-login. Graph SIN proxy; auth.openai.com con proxy sticky."""
+    """OTP re-login via curl_cffi (directo primero, luego proxy)."""
     rt, cid, _, _ = _creds(email)
     if not rt:
         raise RuntimeError(f"{email}: sin refresh_token en BD")
-    ultimo_err = None
-    for _ in range(4):
-        proxy_raw = _proxy_asignar()
-        purl = _proxy_url(proxy_raw)
-        try:
-            sw = _login_con_proxy(email, rt, cid, proxy_raw, purl)
-            if sw:
-                return sw
-        except _Validate403 as e:
-            ultimo_err = e
-            _log(f"login {email}: validate 403 proxy "
-                 f"{(proxy_raw or '-').split(':')[0]}; otro")
-            continue
-        except Exception as e:
-            ultimo_err = e
-            _log(f"login {email} fallo: {str(e)[:120]}")
-            continue
-    raise ultimo_err or RuntimeError("login agotado")
-
-
-class _Validate403(Exception):
-    pass
-
-
-def _login_con_proxy(email, rt, cid, proxy_raw, purl):
-    # Graph / login.live SIN proxy (fiable)
-    graph = httpx.Client(timeout=30, follow_redirects=True, headers={"User-Agent": UA})
-    tok = graph.post("https://login.live.com/oauth20_token.srf",
-                     data={"client_id": cid, "grant_type": "refresh_token",
-                           "refresh_token": rt,
-                           "scope": "offline_access Mail.Read"})
-    if tok.status_code != 200:
-        raise RuntimeError(f"refresh_token invalido ({tok.status_code})")
-    GH = {"Authorization": "Bearer " + tok.json()["access_token"]}
-
-    # ChatGPT / auth CON proxy
-    http = httpx.Client(proxy=purl, timeout=45, follow_redirects=True,
-                        headers={"User-Agent": UA})
-    csrf = http.get("https://chatgpt.com/api/auth/csrf").json().get("csrfToken")
-    if not csrf:
-        raise RuntimeError("sin csrf")
-    au = http.post("https://chatgpt.com/api/auth/signin/openai",
-                   params={"prompt": "login", "screen_hint": "login_or_signup",
-                           "login_hint": email},
-                   data={"callbackUrl": "https://chatgpt.com/",
-                         "csrfToken": csrf, "json": "true"}).json().get("url")
-    if not au:
-        raise RuntimeError("sin authorize url")
-    http.get(au)
-    time.sleep(random.uniform(2, 4))
-    send = http.get("https://auth.openai.com/api/accounts/email-otp/send",
-                    headers={"Referer": "https://auth.openai.com/email-verification"})
-    if send.status_code >= 400:
-        raise RuntimeError(f"otp send {send.status_code}")
-
-    trigger = time.time()
-    cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(trigger - 5))
-    otp = None
-    for _ in range(20):
-        time.sleep(5)
-        for fid in ("inbox", "junkemail"):
-            try:
-                msgs = graph.get(
-                    f"https://graph.microsoft.com/v1.0/me/mailFolders/{fid}/messages",
-                    params={"$top": 5, "$orderby": "receivedDateTime desc",
-                            "$filter": f"receivedDateTime ge {cutoff}",
-                            "$select": "subject,from,body"},
-                    headers=GH).json().get("value", [])
-            except Exception:
-                continue
-            for m in msgs:
-                de = m.get("from", {}).get("emailAddress", {}).get("address", "")
-                if "openai" not in de.lower():
-                    continue
-                cuerpo = re.sub(r"<[^>]+>", " ",
-                                str(m.get("body", {}).get("content", "")))
-                mm = re.search(r"(^|[^0-9])([0-9]{6})([^0-9]|$)",
-                               cuerpo + " " + (m.get("subject") or ""))
-                if mm:
-                    otp = mm.group(2)
-            if otp:
-                break
-        if otp:
-            break
-    if not otp:
-        raise RuntimeError("OTP no llegado en 100s")
-
-    val = http.post("https://auth.openai.com/api/accounts/email-otp/validate",
-                    json={"code": otp},
-                    headers={"Accept": "application/json",
-                             "Referer": "https://auth.openai.com/email-verification"})
-    if val.status_code != 200:
-        raise _Validate403(f"validate {val.status_code}")
-    try:
-        cont = val.json().get("continue_url", "")
-    except Exception:
-        cont = ""
-    if cont:
-        try:
-            http.get(cont if cont.startswith("http")
-                     else "https://auth.openai.com" + cont)
-        except Exception:
-            pass
-    # create_account si es signup fresco; ignorar fallo (login existente)
-    try:
-        bd = f"{random.randint(1980, 2002)}-{random.randint(1, 12):02d}-{random.randint(1, 28):02d}"
-        nombre = f"{random.choice(['Alex', 'Sam', 'Jordan'])} {random.choice(['Smith', 'Lee', 'Kim'])}"
-        cre = http.post("https://auth.openai.com/api/accounts/create_account",
-                        json={"name": nombre, "birthdate": bd},
-                        headers={"Accept": "application/json",
-                                 "Content-Type": "application/json",
-                                 "Origin": "https://auth.openai.com",
-                                 "Referer": "https://auth.openai.com/about-you"})
-        if cre.status_code == 200:
-            cont2 = cre.json().get("continue_url", "")
-            if cont2:
-                http.get(cont2 if cont2.startswith("http")
-                         else "https://auth.openai.com" + cont2)
-    except Exception:
-        pass
-    time.sleep(2)
-
-    ses = http.get("https://chatgpt.com/api/auth/session").json()
-    at = ses.get("accessToken", "")
-    if not at:
-        raise RuntimeError("sesion vacia")
-
+    proxy_raw = _proxy_asignar()
+    r = openai_auth.login_or_register(
+        email, rt, cid, proxy_raw=proxy_raw, crear_cuenta=False)
+    if r.get("error"):
+        # un reintento con otro proxy
+        proxy_raw2 = _proxy_asignar()
+        r = openai_auth.login_or_register(
+            email, rt, cid, proxy_raw=proxy_raw2, crear_cuenta=False)
+        if r.get("error"):
+            raise RuntimeError(r["error"])
+        proxy_raw = proxy_raw2
     sw = SesionWeb(email)
-    sw.at = at
+    sw.at = r["access_token"]
     sw.ts = time.time()
-    sw.proxy_raw = proxy_raw or ""
-    sw.cookies = dict(http.cookies)
+    sw.proxy_raw = r.get("proxy_raw") or proxy_raw or ""
+    sw.cookies = r.get("cookies") or {}
+    sw.img_until = 0
     sw.guardar()
-    _update_at_db(email, at)
-    _log(f"login OK {email} (proxy {(proxy_raw or '-').split(':')[0]})")
+    _update_at_db(email, sw.at)
+    with _img_ex_lock:
+        _img_exhausted.pop(email, None)
+    _log(f"login OK {email} (proxy={(sw.proxy_raw or 'direct').split(':')[0]})")
     return sw
 
 
 def _invalidar(email, motivo):
+    """Saca de memoria/disco. Si es token revocado, limpia AT pero deja 'lista'
+    para que el warmer pueda re-loguear por OTP. Otros motivos -> error."""
     try:
         os.remove(_sess_path(email))
     except OSError:
         pass
     with _mem_lock:
         _mem_sess.pop(email, None)
+    motivo_l = (motivo or "").lower()
+    revocado = "401" in motivo_l or "revoc" in motivo_l or "token" in motivo_l
     c = _db()
     try:
-        c.execute("UPDATE cuentas SET estado='error', detalle=?, ts_actualizacion=? "
-                  "WHERE email=? AND estado='lista'",
-                  (motivo[:300],
-                   datetime.datetime.now(timezone.utc).isoformat(), email))
+        if revocado:
+            c.execute(
+                "UPDATE cuentas SET access_token='', detalle=?, ts_actualizacion=? "
+                "WHERE email=? AND estado='lista'",
+                (motivo[:300],
+                 datetime.datetime.now(timezone.utc).isoformat(), email))
+        else:
+            c.execute(
+                "UPDATE cuentas SET estado='error', detalle=?, ts_actualizacion=? "
+                "WHERE email=? AND estado='lista'",
+                (motivo[:300],
+                 datetime.datetime.now(timezone.utc).isoformat(), email))
         c.commit()
     finally:
         c.close()
@@ -753,7 +667,7 @@ def _invalidar(email, motivo):
 # --------------------------------------------------------------- warmer
 
 def warm_now(n=None):
-    """Calienta hasta n sesiones desde AT de BD. No hace OTP lento."""
+    """Calienta sesiones. Primero AT vivos; si faltan, OTP re-login (background OK)."""
     global _warm_busy
     n = n or WARM_TARGET
     with _warm_lock:
@@ -761,6 +675,10 @@ def warm_now(n=None):
             return status_snapshot()
         _warm_busy = True
     try:
+        # limpiar memoria con AT muerto
+        for s in list(_sesiones_calientes()):
+            if not s.probe_ok():
+                _invalidar(s.email, "401 warm re-probe")
         vivas = _sesiones_calientes()
         need = max(0, n - len(vivas))
         if need <= 0:
@@ -768,12 +686,13 @@ def warm_now(n=None):
         c = _db()
         try:
             rows = c.execute(
-                "SELECT email FROM cuentas WHERE estado='lista' AND access_token IS NOT NULL "
-                "AND access_token!='' ORDER BY ts_registro DESC LIMIT 40"
+                "SELECT email, access_token FROM cuentas WHERE estado='lista' "
+                "ORDER BY ts_registro DESC LIMIT 50"
             ).fetchall()
         finally:
             c.close()
         warmed = 0
+        # pase 1: ATs existentes
         for row in rows:
             if warmed >= need:
                 break
@@ -781,13 +700,36 @@ def warm_now(n=None):
             with _mem_lock:
                 if email in _mem_sess and _mem_sess[email].fresca():
                     continue
+            if not (row["access_token"] or "").strip():
+                continue
             try:
                 _log(f"warm: probe AT {email}")
                 s = _sesion_lista(email, allow_login=False)
-                warmed += 1
-                _log(f"warm OK {s.email}")
+                if s.probe_ok():
+                    warmed += 1
+                    _log(f"warm OK {s.email}")
+                else:
+                    _invalidar(email, "401 warm probe")
             except Exception as e:
                 _log(f"warm skip {email}: {str(e)[:100]}")
+        # pase 2: OTP re-login de las mas nuevas sin sesion caliente
+        if warmed < need:
+            for row in rows:
+                if warmed >= need:
+                    break
+                email = row["email"]
+                with _mem_lock:
+                    if email in _mem_sess and _mem_sess[email].fresca():
+                        continue
+                try:
+                    _log(f"warm OTP {email}")
+                    s = login(email)
+                    with _mem_lock:
+                        _mem_sess[s.email] = s
+                    warmed += 1
+                    _log(f"warm OTP OK {s.email}")
+                except Exception as e:
+                    _log(f"warm OTP skip {email}: {str(e)[:100]}")
         return status_snapshot()
     finally:
         _warm_busy = False
@@ -1358,26 +1300,41 @@ def images_generations(body: dict):
     prompt = (body.get("prompt") or "").strip()
     if not prompt:
         raise HTTPException(400, "prompt requerido")
-    _require_warm_or_503()
+    # warm sync corto (solo ATs vivos, sin OTP)
+    try:
+        warm_now(min(3, WARM_TARGET))
+    except Exception:
+        pass
+    cands = _candidatos_imagen(solo_calientes=True)
+    if not cands:
+        threading.Thread(target=lambda: warm_now(WARM_TARGET), daemon=True).start()
+        raise HTTPException(
+            503,
+            "sin cuentas calientes con cupo de imagen; calentando en background. "
+            "POST /gw/warm y reintenta en 30-90s (o POST /jobs/start para cuentas nuevas).",
+        )
     urls, ultimo = [], None
     usados = set()
     t0 = time.time()
-    for intento in range(6):
-        # margen anti-524 Cloudflare (~100s)
-        if time.time() - t0 > 85:
+    for intento in range(min(4, len(cands) + 1)):
+        if time.time() - t0 > 80:
             ultimo = (ultimo or "") + " | timeout anti-524"
             break
         try:
-            sw = _sesion_para_imagen(excluir=usados, allow_login=ALLOW_COLD)
+            sw = _sesion_para_imagen(excluir=usados, allow_login=False)
             usados.add(sw.email)
             S, headers, r = _conversar(
                 sw, f"Please generate one image: {prompt}", [],
                 system_hints=["picture_v2"],
             )
-            if r.status_code in (401, 403):
-                if r.status_code == 401:
-                    _invalidar(sw.email, f"{r.status_code} images")
-                ultimo = f"HTTP {r.status_code}"
+            if r.status_code == 401:
+                _invalidar(sw.email, "401 images")
+                ultimo = "401"
+                continue
+            if r.status_code == 403:
+                ultimo = f"403: {r.text[:100]}"
+                with _mem_lock:
+                    _mem_sess.pop(sw.email, None)
                 continue
             if r.status_code != 200:
                 ultimo = f"HTTP {r.status_code}"
@@ -1390,15 +1347,20 @@ def images_generations(body: dict):
                 ultimo = f"cupo imagen {sw.email}"
                 continue
             ultimo = (text or "")[:160] or "sin imagen"
+        except RuntimeError as e:
+            ultimo = str(e)
+            _log(f"images intento {intento + 1}: {ultimo[:120]}")
+            break
         except Exception as e:
             ultimo = f"{type(e).__name__}: {e}"
             _log(f"images intento {intento + 1}: {ultimo[:120]}")
+            if "401" in ultimo:
+                continue
     if not urls:
-        code = 503 if "cupo" in (ultimo or "") else 502
+        code = 503 if ("cupo" in (ultimo or "") or "sin cuentas" in (ultimo or "")) else 502
         raise HTTPException(
             code,
             f"images: {ultimo or 'sin resultado'}. "
-            "Necesitas cuentas lista nuevas con cupo free de imagen "
-            "(POST /jobs/start + /gw/warm) o esperar el reset diario.",
+            "POST /jobs/start + /gw/warm para cuentas con cupo, o espera reset diario.",
         )
     return {"created": int(time.time()), "data": [{"url": u} for u in urls]}
