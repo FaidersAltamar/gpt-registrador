@@ -1,0 +1,20 @@
+services:
+  registrador:
+    build: https://github.com/FaidersAltamar/gpt-registrador.git#main
+    container_name: gpt-registrador
+    restart: unless-stopped
+    environment:
+      ADMIN_TOKEN: reg_admin_Xk42Pqw8Ns76Vm1Lz09Td3Ke
+      DATA_DIR: /data
+    volumes:
+      - registrador-data:/data
+    ports:
+      - "8901:8901"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8901/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  registrador-data:
