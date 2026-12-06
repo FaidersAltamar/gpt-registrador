@@ -21,6 +21,9 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
 
+import auto_worker
+import proxy_miner
+
 APP_TOKEN = os.environ.get("ADMIN_TOKEN", "reg_admin_DEFAULTCAMBIAME")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "registrador.db")
@@ -420,12 +423,10 @@ def listar_proxies(x_admin_token: Optional[str] = Header(None)):
 def arranque_loops():
     """Arranca miner de proxies + worker de creacion automatica."""
     try:
-        import auto_worker
         auto_worker.arrancar_en_hilo()
     except Exception as e:
         print(f"[startup] auto_worker no arranco: {e}", flush=True)
     try:
-        import proxy_miner
         proxy_miner.arrancar_en_hilo()
     except Exception as e:
         print(f"[startup] proxy_miner no arranco: {e}", flush=True)
