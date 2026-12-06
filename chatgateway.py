@@ -1216,9 +1216,13 @@ def chat(body: dict):
     conv_prev = body.get("conversation_id")
     texto, imgs_urls = _parse_messages(body.get("messages"))
     quiere_img = bool(imgs_urls) or bool(
-        re.search(r"generat\w* (an? )?image|crea(r|te)? (una )?imagen|"
-                  r"picture_v2|dall-?e|translate.*(image|ad|anuncio)|"
-                  r"recreate|regenera", texto, re.I)
+        re.search(
+            r"generat\w*.{0,60}images?|crea\w*.{0,40}imagen|"
+            r"picture_v2|dall-?e|translate.{0,80}(image|ad|anuncio|advert)|"
+            r"recreate|regenera|make.{0,40}image|draw.{0,40}|"
+            r"anuncio|advertisement|product ad",
+            texto, re.I,
+        )
     )
 
     if not email_req:
