@@ -305,6 +305,18 @@ class SesionWeb:
             raise RuntimeError("sesion sin accessToken")
         self.at = at
         self.ts = time.time()
+
+        # 6.5) warm-up (formula probada: home + /me ANTES de la primera conversacion)
+        try:
+            self.s.get("https://chatgpt.com/", timeout=20)
+        except Exception:
+            pass
+        try:
+            self.s.get("https://chatgpt.com/backend-api/me",
+                       headers={"Authorization": f"Bearer {at}"}, timeout=20)
+        except Exception:
+            pass
+
         self.guardar()
         _log(f"login OK {self.email} (proxy {self.proxy_raw.split(':')[0] if self.proxy_raw else '-'})")
         return self

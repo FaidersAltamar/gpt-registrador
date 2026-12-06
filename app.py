@@ -334,6 +334,28 @@ def gw_models(authorization: Optional[str] = Header(None)):
     return chatgateway.models()
 
 
+@app.get("/gw/status")
+def gw_status(x_admin_token: Optional[str] = Header(None)):
+    """Estado del gateway: sesiones calientes en memoria y en disco."""
+    chequear_token(x_admin_token)
+    mem = [{"email": e, "edad_min": round((time.time() - s.ts) / 60, 1)}
+           for e, s in chatgateway._mem_sess.items()]
+    disk = []
+    try:
+        for fn in os.listdir(chatgateway.SESS_DIR):
+            try:
+                d = json.load(open(os.path.join(chatgateway.SESS_DIR, fn),
+                                   encoding="utf-8"))
+                disk.append({"email": d.get("email"), "edad_horas":
+                             round((time.time() - d.get("ts", 0)) / 3600, 1)})
+            except Exception:
+                pass
+    except FileNotFoundError:
+        pass
+    return {"memoria": mem, "disco": disk,
+            "objetivo_calientes": chatgateway.WARM_TARGET}
+
+
 @app.post("/accounts/import")
 def importar_cuentas(body: dict, x_admin_token: Optional[str] = Header(None)):
     chequear_token(x_admin_token)
