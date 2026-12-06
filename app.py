@@ -153,6 +153,16 @@ def formato_proxy(p):
 
 # ---------------------------------------------------------------- registro
 
+def _cargar_pool_proxies_auth():
+    """Alimenta openai_auth con proxies vivos (prioridad poco usados)."""
+    c = db()
+    filas = c.execute(
+        "SELECT proxy FROM proxies WHERE vivo=1 ORDER BY usos ASC, RANDOM() LIMIT 30"
+    ).fetchall()
+    c.close()
+    openai_auth.set_proxy_pool([f["proxy"] for f in filas])
+
+
 def registrar_una(job_id):
     """Toma una cuenta 'nueva', registra en ChatGPT, guarda sesion."""
     c = db()
@@ -165,6 +175,7 @@ def registrar_una(job_id):
               (datetime.now(timezone.utc).isoformat(), email))
     c.commit(); c.close()
 
+    _cargar_pool_proxies_auth()
     proxy_crudo = proxy_libre(db())
     proxy = formato_proxy(proxy_crudo) if proxy_crudo else None
     c = db(); c.execute("UPDATE cuentas SET proxy=? WHERE email=?", (proxy_crudo, email)); c.commit(); c.close()
@@ -191,22 +202,25 @@ def registrar_una(job_id):
         return fallar(r["error"])
 
     at = r["access_token"]
+    used_proxy = r.get("proxy_raw") or proxy_crudo
     c = db()
     c.execute("UPDATE cuentas SET estado='lista', access_token=?, detalle=?,"
-              " ts_registro=?, ts_actualizacion=? WHERE email=?",
-              (at, r.get("detalle", ""), datetime.now(timezone.utc).isoformat(),
+              " proxy=?, ts_registro=?, ts_actualizacion=? WHERE email=?",
+              (at, r.get("detalle", ""), used_proxy,
+               datetime.now(timezone.utc).isoformat(),
                datetime.now(timezone.utc).isoformat(), email))
     c.commit(); c.close()
     with open(SESS_TXT, "a", encoding="utf-8") as f:
         f.write(f"{email}|{at}\n")
     COLA._log(job_id, f"OK {email}")
-    if proxy_crudo:
-        marcar_proxy(proxy_crudo, True)
+    if used_proxy:
+        marcar_proxy(used_proxy, True)
     return "ok"
 
 
 def _flujo_registro(email, refresh_token, client_id, proxy, proxy_crudo=None):
-    """Registro via curl_cffi (directo primero). Graph sin proxy."""
+    """Registro via curl_cffi + pool de proxies (Graph sin proxy)."""
+    _cargar_pool_proxies_auth()
     r = openai_auth.login_or_register(
         email, refresh_token, client_id,
         proxy_raw=proxy_crudo,
@@ -220,7 +234,11 @@ def _flujo_registro(email, refresh_token, client_id, proxy, proxy_crudo=None):
             r.get("proxy_raw") or proxy_crudo or "")
     except Exception as e:
         print(f"[registro] guardar_sesion fallo: {e}", flush=True)
-    return {"access_token": r["access_token"], "detalle": r.get("detalle", "")}
+    return {
+        "access_token": r["access_token"],
+        "detalle": r.get("detalle", ""),
+        "proxy_raw": r.get("proxy_raw") or proxy_crudo or "",
+    }
 
 # ---------------------------------------------------------------- endpoints
 

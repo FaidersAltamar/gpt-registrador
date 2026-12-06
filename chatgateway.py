@@ -604,21 +604,25 @@ def _sesion_para_imagen(excluir=None, allow_login=False):
 # --------------------------------------------------------------- login OTP
 
 def login(email):
-    """OTP re-login via curl_cffi (directo primero, luego proxy)."""
+    """OTP re-login via curl_cffi + pool de proxies vivos."""
     rt, cid, _, _ = _creds(email)
     if not rt:
         raise RuntimeError(f"{email}: sin refresh_token en BD")
+    # alimentar pool
+    try:
+        c = _db()
+        pool = [r["proxy"] for r in c.execute(
+            "SELECT proxy FROM proxies WHERE vivo=1 ORDER BY usos ASC, RANDOM() LIMIT 25"
+        ).fetchall()]
+        c.close()
+        openai_auth.set_proxy_pool(pool)
+    except Exception:
+        pass
     proxy_raw = _proxy_asignar()
     r = openai_auth.login_or_register(
         email, rt, cid, proxy_raw=proxy_raw, crear_cuenta=False)
     if r.get("error"):
-        # un reintento con otro proxy
-        proxy_raw2 = _proxy_asignar()
-        r = openai_auth.login_or_register(
-            email, rt, cid, proxy_raw=proxy_raw2, crear_cuenta=False)
-        if r.get("error"):
-            raise RuntimeError(r["error"])
-        proxy_raw = proxy_raw2
+        raise RuntimeError(r["error"])
     sw = SesionWeb(email)
     sw.at = r["access_token"]
     sw.ts = time.time()

@@ -120,10 +120,23 @@ def login_or_register(email: str, refresh_token: str, client_id: str,
     except Exception as e:
         return {"error": str(e)}
 
-    # Orden: directo primero (validate 403 suele ser proxy quemado), luego proxy
-    intentos = [None]
+    # VPS IP suele estar quemada en auth.openai.com → proxy primero, directo ultimo
+    intentos = []
     if proxy_raw:
         intentos.append(proxy_raw)
+    # extras opcionales (lista de crudos)
+    extras = []
+    try:
+        extras = list(proxy_pool() or [])
+    except Exception:
+        extras = []
+    for px in extras:
+        if px and px not in intentos:
+            intentos.append(px)
+        if len(intentos) >= 6:
+            break
+    if None not in intentos:
+        intentos.append(None)  # directo al final
 
     ultimo = None
     for px in intentos:
@@ -131,21 +144,38 @@ def login_or_register(email: str, refresh_token: str, client_id: str,
             return _login_once(email, GH, px, crear_cuenta=crear_cuenta)
         except Exception as e:
             ultimo = f"{type(e).__name__}: {e}"
-            # validate 403 / otp send → probar siguiente
             continue
     return {"error": ultimo or "login agotado"}
+
+
+_PROXY_POOL = []
+
+
+def set_proxy_pool(raw_list):
+    global _PROXY_POOL
+    _PROXY_POOL = [p for p in (raw_list or []) if p]
+
+
+def proxy_pool():
+    return list(_PROXY_POOL)
 
 
 def _login_once(email: str, GH: dict, proxy_raw: Optional[str],
                 crear_cuenta: bool = True) -> dict:
     S = _cffi_session(proxy_raw)
-    S.get("https://chatgpt.com/", timeout=30)
+    home = S.get("https://chatgpt.com/", timeout=30)
+    if home.status_code >= 400:
+        raise RuntimeError(f"chatgpt home {home.status_code}")
 
-    csrf = S.get("https://chatgpt.com/api/auth/csrf", timeout=20).json().get("csrfToken")
+    csrf_r = S.get("https://chatgpt.com/api/auth/csrf", timeout=20)
+    try:
+        csrf = csrf_r.json().get("csrfToken")
+    except Exception:
+        raise RuntimeError(f"csrf no-json HTTP {csrf_r.status_code}")
     if not csrf:
         raise RuntimeError("sin csrf")
 
-    au = S.post(
+    au_r = S.post(
         "https://chatgpt.com/api/auth/signin/openai",
         params={
             "prompt": "login",
@@ -158,7 +188,11 @@ def _login_once(email: str, GH: dict, proxy_raw: Optional[str],
             "json": "true",
         },
         timeout=25,
-    ).json().get("url")
+    )
+    try:
+        au = au_r.json().get("url")
+    except Exception:
+        raise RuntimeError(f"signin no-json HTTP {au_r.status_code}")
     if not au:
         raise RuntimeError("sin authorize url")
 
