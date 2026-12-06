@@ -35,17 +35,76 @@ SESS_DIR = os.path.join(DATA_DIR, "gw_sess")
 
 CHAT_TIMEOUT = float(os.getenv("GW_CHAT_TIMEOUT", "420"))
 SESS_TTL_H = float(os.getenv("GW_SESS_TTL_HORAS", "96"))
-WARM_TARGET = int(os.getenv("GW_WARM_SESIONES", "3"))
+WARM_TARGET = int(os.getenv("GW_WARM_SESIONES", "5"))
 ALLOW_COLD = os.getenv("GW_ALLOW_COLD_LOGIN", "0").strip() in ("1", "true", "yes")
+IMG_COOLDOWN_H = float(os.getenv("GW_IMG_COOLDOWN_HORAS", "20"))
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 DATA_BUILD = "prod-be885abbfcfe7b1f511e88b3003d9ee44757fbad"
 IMPERSONATE = "chrome124"
 
+_CUPO_IMG_RE = re.compile(
+    r"not enough usage|more will be available|usage available on your plan|"
+    r"limit (?:for|on) (?:creating |generating )?images|"
+    r"can(?:not|'t) create images|ran out of (?:image )?generations|"
+    r"no hay suficiente uso|mas estara disponible|más estará disponible",
+    re.I,
+)
+
 _mem_sess = {}
 _mem_lock = threading.Lock()
 _warm_lock = threading.Lock()
 _warm_busy = False
+_img_exhausted = {}  # email -> unix ts hasta cuando no usar para imagen
+_img_ex_lock = threading.Lock()
+
+
+def _es_cupo_imagen(text: str) -> bool:
+    return bool(text and _CUPO_IMG_RE.search(text))
+
+
+def _marcar_img_agotada(email: str, horas: float = None):
+    hasta = time.time() + (horas if horas is not None else IMG_COOLDOWN_H) * 3600
+    with _img_ex_lock:
+        _img_exhausted[email] = max(_img_exhausted.get(email, 0), hasta)
+    with _mem_lock:
+        s = _mem_sess.get(email)
+        if s:
+            s.img_until = hasta
+            try:
+                s.guardar()
+            except Exception:
+                pass
+            _log(f"img cupo agotado {email} hasta +{IMG_COOLDOWN_H:.0f}h")
+            return
+    try:
+        path = _sess_path(email)
+        d = {}
+        if os.path.isfile(path):
+            d = json.load(open(path, encoding="utf-8"))
+        d["email"] = email
+        d["img_until"] = hasta
+        os.makedirs(SESS_DIR, exist_ok=True)
+        json.dump(d, open(path, "w", encoding="utf-8"))
+    except Exception:
+        pass
+    _log(f"img cupo agotado {email} hasta +{IMG_COOLDOWN_H:.0f}h")
+
+
+def _img_disponible(email: str) -> bool:
+    with _img_ex_lock:
+        hasta = _img_exhausted.get(email, 0)
+    if time.time() < hasta:
+        return False
+    try:
+        sw = SesionWeb(email)
+        if sw.img_until and time.time() < sw.img_until:
+            with _img_ex_lock:
+                _img_exhausted[email] = sw.img_until
+            return False
+    except Exception:
+        pass
+    return True
 
 
 def _log(msg):
@@ -267,6 +326,7 @@ class SesionWeb:
         self.proxy_raw = ""
         self.cookies = {}
         self.device_id = ""
+        self.img_until = 0.0
         self.cargar()
 
     def cargar(self):
@@ -278,6 +338,7 @@ class SesionWeb:
             self.proxy_raw = d.get("proxy_raw", "")
             self.cookies = d.get("cookies", {}) or {}
             self.device_id = d.get("device_id", "")
+            self.img_until = float(d.get("img_until", 0) or 0)
         except Exception:
             pass
 
@@ -286,7 +347,7 @@ class SesionWeb:
         data = {
             "email": self.email, "at": self.at, "ts": self.ts,
             "proxy_raw": self.proxy_raw, "cookies": self.cookies,
-            "device_id": self.device_id,
+            "device_id": self.device_id, "img_until": self.img_until,
         }
         tmp = _sess_path(self.email) + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -360,8 +421,16 @@ def _sesiones_calientes():
 
 
 def status_snapshot():
-    mem = [{"email": e, "edad_min": round((time.time() - s.ts) / 60, 1)}
-           for e, s in list(_mem_sess.items()) if s.fresca()]
+    now = time.time()
+    mem = []
+    for e, s in list(_mem_sess.items()):
+        if not s.fresca():
+            continue
+        mem.append({
+            "email": e,
+            "edad_min": round((now - s.ts) / 60, 1),
+            "img_ok": _img_disponible(e),
+        })
     disk = []
     try:
         for fn in os.listdir(SESS_DIR):
@@ -369,20 +438,29 @@ def status_snapshot():
                 continue
             try:
                 d = json.load(open(os.path.join(SESS_DIR, fn), encoding="utf-8"))
+                em = d.get("email")
                 disk.append({
-                    "email": d.get("email"),
-                    "edad_horas": round((time.time() - d.get("ts", 0)) / 3600, 1),
+                    "email": em,
+                    "edad_horas": round((now - d.get("ts", 0)) / 3600, 1),
+                    "img_ok": _img_disponible(em) if em else False,
                 })
             except Exception:
                 pass
     except FileNotFoundError:
         pass
+    with _img_ex_lock:
+        agotadas = [
+            {"email": e, "horas_restantes": round((t - now) / 3600, 1)}
+            for e, t in _img_exhausted.items() if t > now
+        ]
     return {
         "memoria": mem,
         "disco": disk,
         "objetivo_calientes": WARM_TARGET,
         "warm_busy": _warm_busy,
         "allow_cold_login": ALLOW_COLD,
+        "img_agotadas": agotadas,
+        "img_calientes_ok": sum(1 for m in mem if m.get("img_ok")),
     }
 
 
@@ -459,6 +537,57 @@ def _sesion_lista(email=None, allow_login=True):
         raise RuntimeError("sin sesiones calientes")
     email = _pick_account()
     return _sesion_lista(email, allow_login=True)
+
+
+def _candidatos_imagen(excluir=None):
+    """Emails preferidos para gen de imagen: calientes con cupo, luego lista nueva."""
+    excluir = set(excluir or [])
+    out = []
+    for s in _sesiones_calientes():
+        if s.email not in excluir and _img_disponible(s.email):
+            out.append(s.email)
+    # disco
+    try:
+        for fn in os.listdir(SESS_DIR):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                d = json.load(open(os.path.join(SESS_DIR, fn), encoding="utf-8"))
+            except Exception:
+                continue
+            em = d.get("email")
+            if em and em not in excluir and em not in out and _img_disponible(em):
+                out.append(em)
+    except FileNotFoundError:
+        pass
+    # BD mas nuevas primero (mas chance de cupo intacto)
+    c = _db()
+    try:
+        rows = c.execute(
+            "SELECT email FROM cuentas WHERE estado='lista' AND access_token IS NOT NULL "
+            "AND access_token!='' ORDER BY ts_registro DESC LIMIT 30"
+        ).fetchall()
+    finally:
+        c.close()
+    for row in rows:
+        em = row["email"]
+        if em not in excluir and em not in out and _img_disponible(em):
+            out.append(em)
+    return out
+
+
+def _sesion_para_imagen(excluir=None, allow_login=False):
+    """Toma sesion con cupo de imagen; calienta on-demand desde AT si hace falta."""
+    for email in _candidatos_imagen(excluir):
+        try:
+            return _sesion_lista(email, allow_login=False)
+        except Exception as e:
+            _log(f"img skip {email}: {str(e)[:80]}")
+            continue
+    if allow_login or ALLOW_COLD:
+        email = _pick_account()
+        return _sesion_lista(email, allow_login=True)
+    raise RuntimeError("sin cuentas con cupo de imagen calientes")
 
 
 # --------------------------------------------------------------- login OTP
@@ -980,7 +1109,7 @@ def _download_ptr(S, headers, ptr):
     return None
 
 
-def _parse_response(S, headers, r):
+def _parse_response(S, headers, r, wait_images=True):
     body = r.content
     if isinstance(body, bytes):
         body = body.decode("utf-8", errors="replace")
@@ -1003,9 +1132,13 @@ def _parse_response(S, headers, r):
         if fin and (prev or ptrs or urls):
             break
 
+    # cupo free: no pollar 60s en vano (provoca CF 524)
+    if _es_cupo_imagen(prev) and not ptrs and not urls:
+        return prev, [], conv
+
     # poll conversacion si faltan imagenes
-    if conv and not ptrs and not urls:
-        for _ in range(20):
+    if wait_images and conv and not ptrs and not urls:
+        for _ in range(12):
             time.sleep(3)
             cr = S.get(f"https://chatgpt.com/backend-api/conversation/{conv}",
                        headers=headers, timeout=60)
@@ -1027,8 +1160,13 @@ def _parse_response(S, headers, r):
                 for u in urls_ev:
                     if u not in urls:
                         urls.append(u)
+            if _es_cupo_imagen(prev):
+                break
             if ptrs or urls:
                 break
+
+    if _es_cupo_imagen(prev) and not ptrs and not urls:
+        return prev, [], conv
 
     # materializar pointers a data-uri / url
     for p in ptrs:
@@ -1077,23 +1215,45 @@ def chat(body: dict):
     email_req = body.get("account_email")
     conv_prev = body.get("conversation_id")
     texto, imgs_urls = _parse_messages(body.get("messages"))
+    quiere_img = bool(imgs_urls) or bool(
+        re.search(r"generat\w* (an? )?image|crea(r|te)? (una )?imagen|"
+                  r"picture_v2|dall-?e|translate.*(image|ad|anuncio)|"
+                  r"recreate|regenera", texto, re.I)
+    )
 
     if not email_req:
         _require_warm_or_503()
 
     ultimo = None
-    for intento in range(4):
+    usados = set()
+    for intento in range(6 if quiere_img else 4):
         try:
             allow = ALLOW_COLD or bool(email_req)
             try:
-                sw = _sesion_lista(email_req, allow_login=allow)
-            except Exception as e:
+                if email_req:
+                    sw = _sesion_lista(email_req, allow_login=allow)
+                elif quiere_img:
+                    sw = _sesion_para_imagen(excluir=usados, allow_login=allow)
+                else:
+                    sw = _sesion_lista(None, allow_login=allow)
+            except Exception:
                 if not allow:
+                    if quiere_img:
+                        # calentar mas ATs en background y 503 claro
+                        threading.Thread(
+                            target=lambda: warm_now(WARM_TARGET), daemon=True
+                        ).start()
+                        raise HTTPException(
+                            503,
+                            "sin cupo de imagen en sesiones calientes; "
+                            "POST /gw/warm y reintenta en 20-40s "
+                            "(o espera reset diario del plan free).",
+                        )
                     _require_warm_or_503()
                 raise
+            usados.add(sw.email)
             S = sw._cffi()
             headers = sw.headers_base()
-            # asegurar device cookie
             try:
                 S.get("https://chatgpt.com/", timeout=20)
                 did = S.cookies.get("oai-did") or sw.device_id
@@ -1113,7 +1273,6 @@ def chat(body: dict):
                 ultimo = "401"
                 continue
             if r.status_code == 403:
-                # no invalidar siempre: puede ser sentinel; reintentar otra
                 ultimo = f"403: {r.text[:120]}"
                 _log(f"403 {sw.email}: {r.text[:100]}")
                 with _mem_lock:
@@ -1121,13 +1280,24 @@ def chat(body: dict):
                 continue
             if r.status_code == 429:
                 ultimo = "429"
-                time.sleep(8)
+                time.sleep(5)
                 continue
             if r.status_code != 200:
                 ultimo = f"HTTP {r.status_code}: {r.text[:130]}"
                 continue
 
-            text, urls, conv_out = _parse_response(S2, headers2, r)
+            text, urls, conv_out = _parse_response(
+                S2, headers2, r, wait_images=quiere_img
+            )
+            if quiere_img and _es_cupo_imagen(text) and not urls:
+                _marcar_img_agotada(sw.email)
+                ultimo = f"cupo imagen {sw.email}"
+                continue
+            if quiere_img and not urls and not text:
+                ultimo = "sin imagen ni texto"
+                continue
+            # vision/gen: si pide imagen y solo texto de cupo ya rotamos;
+            # si pide imagen y hay texto util sin url, devolver (modelo rechazo)
             if stream:
                 return _stream_fake(text)
             contenido = text + "".join(f"\n\n![imagen]({u})" for u in urls)
@@ -1148,6 +1318,12 @@ def chat(body: dict):
         except Exception as e:
             ultimo = f"{type(e).__name__}: {e}"
             _log(f"intento {intento + 1} fallo: {ultimo[:140]}")
+    if quiere_img and "cupo" in (ultimo or ""):
+        raise HTTPException(
+            503,
+            f"todas las sesiones probaron sin cupo de imagen ({ultimo}). "
+            "Calenta cuentas nuevas (POST /jobs/start + /gw/warm) o espera reset.",
+        )
     raise HTTPException(502, f"gateway: {ultimo or 'sin sesiones'}")
 
 
@@ -1183,9 +1359,16 @@ def images_generations(body: dict):
         raise HTTPException(400, "prompt requerido")
     _require_warm_or_503()
     urls, ultimo = [], None
-    for intento in range(3):
+    usados = set()
+    t0 = time.time()
+    for intento in range(6):
+        # margen anti-524 Cloudflare (~100s)
+        if time.time() - t0 > 85:
+            ultimo = (ultimo or "") + " | timeout anti-524"
+            break
         try:
-            sw = _sesion_lista(allow_login=ALLOW_COLD)
+            sw = _sesion_para_imagen(excluir=usados, allow_login=ALLOW_COLD)
+            usados.add(sw.email)
             S, headers, r = _conversar(
                 sw, f"Please generate one image: {prompt}", [],
                 system_hints=["picture_v2"],
@@ -1198,12 +1381,23 @@ def images_generations(body: dict):
             if r.status_code != 200:
                 ultimo = f"HTTP {r.status_code}"
                 continue
-            text, urls, _ = _parse_response(S, headers, r)
+            text, urls, _ = _parse_response(S, headers, r, wait_images=True)
             if urls:
                 break
+            if _es_cupo_imagen(text):
+                _marcar_img_agotada(sw.email)
+                ultimo = f"cupo imagen {sw.email}"
+                continue
             ultimo = (text or "")[:160] or "sin imagen"
         except Exception as e:
             ultimo = f"{type(e).__name__}: {e}"
+            _log(f"images intento {intento + 1}: {ultimo[:120]}")
     if not urls:
-        raise HTTPException(502, f"images: {ultimo or 'sin resultado'}")
+        code = 503 if "cupo" in (ultimo or "") else 502
+        raise HTTPException(
+            code,
+            f"images: {ultimo or 'sin resultado'}. "
+            "Necesitas cuentas lista nuevas con cupo free de imagen "
+            "(POST /jobs/start + /gw/warm) o esperar el reset diario.",
+        )
     return {"created": int(time.time()), "data": [{"url": u} for u in urls]}
