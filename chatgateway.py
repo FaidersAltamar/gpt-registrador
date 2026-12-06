@@ -36,7 +36,7 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "registrador.db")
 SESS_DIR = os.path.join(DATA_DIR, "gw_sess")
 
-CHAT_TIMEOUT = float(os.getenv("GW_CHAT_TIMEOUT", "240"))
+CHAT_TIMEOUT = float(os.getenv("GW_CHAT_TIMEOUT", "420"))
 SESS_TTL_H = float(os.getenv("GW_SESS_TTL_HORAS", "96"))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0"
 
@@ -180,10 +180,10 @@ class SesionWeb:
                    timeout=25)
         trigger = time.time()
 
-        # 4) leer OTP del buzón
+        # 4) leer OTP del buzón (paciencia larga: hasta ~150s)
         cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(trigger - 5))
         otp = None
-        for _ in range(10):
+        for _ in range(25):
             time.sleep(6)
             for fid in ("inbox", "junkemail"):
                 try:
@@ -210,7 +210,7 @@ class SesionWeb:
             if otp:
                 break
         if not otp:
-            raise RuntimeError("OTP no llegado en 60s")
+            raise RuntimeError("OTP no llegado en 150s")
 
         # 5) validar OTP y continuar
         rv = self.s.post("https://auth.openai.com/api/accounts/email-otp/validate",
@@ -424,7 +424,7 @@ def chat(body: dict):
     texto, imgs_urls = _parse_messages(body.get("messages"))
 
     ultimo = None
-    for intento in range(3):
+    for intento in range(4):
         try:
             email = _pick_account(email_req)
             sw = _sesion_lista(email)
