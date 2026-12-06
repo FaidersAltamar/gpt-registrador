@@ -1,27 +1,33 @@
-"""chatgateway.py — Gateway IA estilo OpenAI reutilizando sesiones de registro.
+"""chatgateway.py — Gateway OpenAI-compatible sobre sesiones ChatGPT.
 
-Arquitectura (final, probada):
-  El auto_worker registra cuentas con httpx.Client (flujo _flujo_registro de
-  app.py) y funciona ~50%. Al tener exito, llama guardar_sesion_post_registro()
-  que persiste cookies + proxy + access_token en /data/gw_sess/<email>.json.
-  El gateway CONSUME esas sesiones: httpx.Client con el MISMO proxy y las
-  MISMAS cookies => la sesion que acaba de crear la cuenta es la que conversa.
-  Si no hay sesion cached, hace login completo espejando _flujo_registro.
+Flujo:
+  1) Calienta desde access_token de cuentas `lista` (probe /backend-api/me).
+  2) Conversacion: curl_cffi chrome + sentinel PoW + /f/conversation.
+  3) Si el AT murio: OTP re-login (Graph SIN proxy) y guarda sesion.
+  4) Si no hay sesion caliente, responde 503 rapido (evita Cloudflare 524).
 """
 
+from __future__ import annotations
+
+import base64
+import datetime
+import hashlib
 import json
 import os
+import random
 import re
+import sqlite3
+import threading
 import time
 import uuid
-import base64
-import sqlite3
-import random
-import threading
-import datetime
+from datetime import timezone, timedelta
 
-import requests
 import httpx
+
+try:
+    from curl_cffi import requests as cffi
+except Exception:  # pragma: no cover
+    cffi = None
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "registrador.db")
@@ -30,11 +36,16 @@ SESS_DIR = os.path.join(DATA_DIR, "gw_sess")
 CHAT_TIMEOUT = float(os.getenv("GW_CHAT_TIMEOUT", "420"))
 SESS_TTL_H = float(os.getenv("GW_SESS_TTL_HORAS", "96"))
 WARM_TARGET = int(os.getenv("GW_WARM_SESIONES", "3"))
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0"
+ALLOW_COLD = os.getenv("GW_ALLOW_COLD_LOGIN", "0").strip() in ("1", "true", "yes")
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+DATA_BUILD = "prod-be885abbfcfe7b1f511e88b3003d9ee44757fbad"
+IMPERSONATE = "chrome124"
 
 _mem_sess = {}
 _mem_lock = threading.Lock()
-_build_lock = threading.Lock()
+_warm_lock = threading.Lock()
+_warm_busy = False
 
 
 def _log(msg):
@@ -47,18 +58,113 @@ def _db():
     return c
 
 
+# --------------------------------------------------------------- PoW sentinel
+
+def _parse_time():
+    now = datetime.datetime.now(timezone(timedelta(hours=-5)))
+    return now.strftime("%a %b %d %Y %H:%M:%S") + " GMT-0500 (Colombia Standard Time)"
+
+
+def _pow_config(user_agent):
+    return [
+        random.choice([16, 24, 32]) + random.choice([3000, 4000, 6000]),
+        _parse_time(),
+        None,
+        random.random(),
+        user_agent,
+        None,
+        DATA_BUILD,
+        "en-US",
+        "en-US,es-US,en,es",
+        0,
+        "webdriver−false",
+        "location",
+        "document",
+        time.perf_counter(),
+        str(uuid.uuid4()),
+        "",
+        8,
+        int(time.time()),
+    ]
+
+
+def _pow_answer(seed, diff, config, max_attempts=500000):
+    seed_encoded = seed.encode()
+    p1 = (json.dumps(config[:3], separators=(",", ":"), ensure_ascii=False)[:-1] + ",").encode()
+    p2 = ("," + json.dumps(config[4:9], separators=(",", ":"), ensure_ascii=False)[1:-1] + ",").encode()
+    p3 = ("," + json.dumps(config[10:], separators=(",", ":"), ensure_ascii=False)[1:]).encode()
+    target = bytes.fromhex(diff) if len(diff) % 2 == 0 else bytes.fromhex(diff + "0")
+    for i in range(max_attempts):
+        string = p1 + str(i).encode() + p2 + str(i >> 1).encode() + p3
+        enc = base64.b64encode(string)
+        hv = hashlib.sha3_512(seed_encoded + enc).digest()
+        if hv[: len(target)] <= target:
+            return enc.decode(), True
+    return "wQ8Lk5FbGpA2NcR9dShT6gYjU7VxZ4D", False
+
+
+def _requirements_token(config):
+    require, ok = _pow_answer(format(random.random()), "0fffff", config)
+    if not ok:
+        raise RuntimeError("requirements PoW fail")
+    return "gAAAAAC" + require
+
+
+def _proof_token(required, seed="", difficulty="", user_agent=None):
+    if not required:
+        return None
+    screen = random.choice([3008, 4010, 6000]) * random.choice([1, 2, 4])
+    parse_time = datetime.datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    cfg = [
+        screen, parse_time, None, 0, user_agent or UA,
+        "https://tcr9i.chat.openai.com/v2/35536E1E-65B4-4D96-9D97-6ADB7EFF8147/api.js",
+        "dpl=1440a687921de39ff5ee56b92807faaadce73f13",
+        "en", "en-US", None,
+        "plugins−[object PluginArray]",
+        random.choice(["_reactListeningcfilawjnerp", "_reactListening9ne2dfo1i47"]),
+        random.choice(["alert", "ontransitionend", "onprogress"]),
+    ]
+    diff_len = len(difficulty or "")
+    for i in range(500000):
+        cfg[3] = i
+        base = base64.b64encode(json.dumps(cfg).encode()).decode()
+        hv = hashlib.sha3_512((seed + base).encode()).digest()
+        if not difficulty or hv.hex()[:diff_len] <= difficulty:
+            return "gAAAAAB" + base
+    return "gAAAAABwQ8Lk5FbGpA2NcR9dShT6gYjU7VxZ4D" + base64.b64encode(f'"{seed}"'.encode()).decode()
+
+
 # --------------------------------------------------------------- captura
 
 def guardar_sesion_post_registro(email, access_token, cookies, proxy_raw):
-    """Llamado por app.py tras registrar OK: congela la sesion ganadora."""
+    """Congela la sesion ganadora del registrador (proxy en formato crudo)."""
     os.makedirs(SESS_DIR, exist_ok=True)
     sw = SesionWeb(email)
     sw.at = access_token
     sw.ts = time.time()
-    sw.proxy_raw = proxy_raw or ""
+    sw.proxy_raw = _normalize_proxy_raw(proxy_raw) or ""
     sw.cookies = dict(cookies or {})
     sw.guardar()
+    with _mem_lock:
+        _mem_sess[email] = sw
     _log(f"sesion capturada de registro: {email}")
+
+
+def _normalize_proxy_raw(raw):
+    """Acepta ip:port:user:pass o http://user:pass@ip:port -> crudo."""
+    if not raw:
+        return ""
+    s = str(raw).strip()
+    if "://" in s or "@" in s:
+        s2 = s.replace("socks5://", "").replace("http://", "").replace("https://", "")
+        if "@" in s2:
+            creds, host = s2.rsplit("@", 1)
+            if ":" in host and ":" in creds:
+                ip, port = host.split(":", 1)
+                user, pw = creds.split(":", 1)
+                return f"{ip}:{port}:{user}:{pw}"
+        return s2
+    return s
 
 
 # --------------------------------------------------------------- pool
@@ -72,7 +178,6 @@ def _pick_account(email=None):
             if not r:
                 raise ValueError(f"'{email}' no esta 'lista'")
             return r["email"]
-        # preferir cuentas con sesion guardada en disco
         guardadas = []
         try:
             guardadas = [fn[:-5].replace("_at_", "@") for fn in os.listdir(SESS_DIR)
@@ -84,6 +189,12 @@ def _pick_account(email=None):
             vivos = {r["email"] for r in rows} & set(guardadas)
             if vivos:
                 return random.choice(sorted(vivos))
+        r = c.execute(
+            "SELECT email FROM cuentas WHERE estado='lista' AND access_token IS NOT NULL "
+            "AND access_token!='' ORDER BY ts_registro DESC LIMIT 20"
+        ).fetchall()
+        if r:
+            return random.choice([x["email"] for x in r])
         r = c.execute("SELECT email FROM cuentas WHERE estado='lista' "
                       "ORDER BY RANDOM() LIMIT 1").fetchone()
         if not r:
@@ -96,14 +207,18 @@ def _pick_account(email=None):
 def _creds(email):
     c = _db()
     try:
-        r = c.execute("SELECT refresh_token, client_id FROM cuentas WHERE email=?",
-                      (email,)).fetchone()
-        return (r["refresh_token"], r["client_id"]) if r else (None, None)
+        r = c.execute(
+            "SELECT refresh_token, client_id, access_token, proxy FROM cuentas WHERE email=?",
+            (email,)).fetchone()
+        if not r:
+            return None, None, None, None
+        return r["refresh_token"], r["client_id"], r["access_token"], r["proxy"]
     finally:
         c.close()
 
 
 def _proxy_url(raw):
+    raw = _normalize_proxy_raw(raw)
     if not raw:
         return None
     p = raw.replace("socks5://", "").replace("http://", "").strip().split(":")
@@ -111,7 +226,7 @@ def _proxy_url(raw):
         return f"http://{':'.join(p[2:-1])}:{p[-1]}@{p[0]}:{p[1]}"
     if len(p) == 2:
         return f"http://{p[0]}:{p[1]}"
-    return raw
+    return raw if raw.startswith("http") else None
 
 
 def _proxy_asignar():
@@ -123,6 +238,16 @@ def _proxy_asignar():
             c.execute("UPDATE proxies SET usos=usos+1 WHERE proxy=?", (r["proxy"],))
             c.commit()
         return r["proxy"] if r else ""
+    finally:
+        c.close()
+
+
+def _update_at_db(email, at):
+    c = _db()
+    try:
+        c.execute("UPDATE cuentas SET access_token=?, ts_actualizacion=? WHERE email=?",
+                  (at, datetime.datetime.now(timezone.utc).isoformat(), email))
+        c.commit()
     finally:
         c.close()
 
@@ -141,6 +266,7 @@ class SesionWeb:
         self.ts = 0.0
         self.proxy_raw = ""
         self.cookies = {}
+        self.device_id = ""
         self.cargar()
 
     def cargar(self):
@@ -150,67 +276,189 @@ class SesionWeb:
             self.at = d.get("at", "")
             self.ts = d.get("ts", 0)
             self.proxy_raw = d.get("proxy_raw", "")
-            self.cookies = d.get("cookies", {})
+            self.cookies = d.get("cookies", {}) or {}
+            self.device_id = d.get("device_id", "")
         except Exception:
             pass
 
     def guardar(self):
         os.makedirs(SESS_DIR, exist_ok=True)
-        data = {"email": self.email, "at": self.at, "ts": self.ts,
-                "proxy_raw": self.proxy_raw, "cookies": self.cookies}
+        data = {
+            "email": self.email, "at": self.at, "ts": self.ts,
+            "proxy_raw": self.proxy_raw, "cookies": self.cookies,
+            "device_id": self.device_id,
+        }
         tmp = _sess_path(self.email) + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f)
         os.replace(tmp, _sess_path(self.email))
 
     def fresca(self):
-        return bool(self.at) and self.cookies and \
-            (time.time() - self.ts) < SESS_TTL_H * 3600
+        return bool(self.at) and (time.time() - self.ts) < SESS_TTL_H * 3600
 
-    def cliente(self):
-        """httpx.Client identico al del registro (mismo proxy+cookies+UA)."""
+    def _cffi(self):
+        if cffi is None:
+            raise RuntimeError("curl_cffi no instalado")
+        proxies = None
         purl = _proxy_url(self.proxy_raw)
-        cli = httpx.Client(proxy=purl, timeout=CHAT_TIMEOUT,
-                           follow_redirects=True,
-                           headers={"User-Agent": UA})
-        for k, v in self.cookies.items():
-            cli.cookies.set(k, v, domain=".chatgpt.com")
-        return cli
+        if purl:
+            proxies = {"http": purl, "https": purl}
+        S = cffi.Session(impersonate=IMPERSONATE, proxies=proxies, timeout=CHAT_TIMEOUT)
+        for k, v in (self.cookies or {}).items():
+            try:
+                S.cookies.set(k, v)
+            except Exception:
+                pass
+        return S
+
+    def headers_base(self):
+        did = self.device_id or str(uuid.uuid4())
+        self.device_id = did
+        return {
+            "Authorization": f"Bearer {self.at}",
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Origin": "https://chatgpt.com",
+            "Referer": "https://chatgpt.com/",
+            "oai-language": "en-US",
+            "oai-device-id": did,
+            "oai-client-version": DATA_BUILD,
+        }
+
+    def probe_ok(self):
+        """Valida AT con /me. True si vivo."""
+        try:
+            S = self._cffi()
+            S.get("https://chatgpt.com/", timeout=20)
+            did = S.cookies.get("oai-did") or self.device_id or str(uuid.uuid4())
+            self.device_id = did
+            for k, v in S.cookies.items():
+                self.cookies[k] = v
+            r = S.get("https://chatgpt.com/backend-api/me",
+                      headers=self.headers_base(), timeout=25)
+            return r.status_code == 200
+        except Exception as e:
+            _log(f"probe {self.email}: {e}")
+            return False
 
 
-def _sesion_lista(email=None):
-    """SesionWeb lista: memoria -> disco -> login nuevo."""
+def _sesiones_calientes():
+    with _mem_lock:
+        return [s for s in _mem_sess.values() if s.fresca()]
+
+
+def status_snapshot():
+    mem = [{"email": e, "edad_min": round((time.time() - s.ts) / 60, 1)}
+           for e, s in list(_mem_sess.items()) if s.fresca()]
+    disk = []
+    try:
+        for fn in os.listdir(SESS_DIR):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                d = json.load(open(os.path.join(SESS_DIR, fn), encoding="utf-8"))
+                disk.append({
+                    "email": d.get("email"),
+                    "edad_horas": round((time.time() - d.get("ts", 0)) / 3600, 1),
+                })
+            except Exception:
+                pass
+    except FileNotFoundError:
+        pass
+    return {
+        "memoria": mem,
+        "disco": disk,
+        "objetivo_calientes": WARM_TARGET,
+        "warm_busy": _warm_busy,
+        "allow_cold_login": ALLOW_COLD,
+    }
+
+
+def _sesion_lista(email=None, allow_login=True):
+    """Sesion lista: memoria -> disco+probe -> AT de BD+probe -> (opcional) OTP."""
     if email:
         with _mem_lock:
             s = _mem_sess.get(email)
             if s and s.fresca():
                 return s
         s = SesionWeb(email)
-        if s.fresca():
+        if s.fresca() and s.probe_ok():
+            s.ts = time.time()
+            s.guardar()
             with _mem_lock:
                 _mem_sess[email] = s
             return s
+        rt, cid, at, proxy = _creds(email)
+        if at:
+            s.at = at
+            s.proxy_raw = _normalize_proxy_raw(proxy) or s.proxy_raw
+            s.ts = time.time()
+            if s.probe_ok():
+                s.guardar()
+                with _mem_lock:
+                    _mem_sess[email] = s
+                return s
+        if not allow_login:
+            raise RuntimeError(f"{email}: sin sesion caliente")
         s = login(email)
         with _mem_lock:
             _mem_sess[s.email] = s
         return s
-    # sin email: preferir memoria caliente
-    with _mem_lock:
-        vivas = [s for s in _mem_sess.values() if s.fresca()]
-        if vivas:
-            return random.choice(vivas)
-    email = _pick_account()
-    return _sesion_lista(email)
 
+    vivas = _sesiones_calientes()
+    if vivas:
+        return random.choice(vivas)
+
+    # disco
+    try:
+        for fn in os.listdir(SESS_DIR):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                d = json.load(open(os.path.join(SESS_DIR, fn), encoding="utf-8"))
+            except Exception:
+                continue
+            em = d.get("email")
+            if not em:
+                continue
+            try:
+                return _sesion_lista(em, allow_login=False)
+            except Exception:
+                continue
+    except FileNotFoundError:
+        pass
+
+    # BD access tokens recientes
+    c = _db()
+    try:
+        rows = c.execute(
+            "SELECT email FROM cuentas WHERE estado='lista' AND access_token IS NOT NULL "
+            "AND access_token!='' ORDER BY ts_registro DESC LIMIT 12"
+        ).fetchall()
+    finally:
+        c.close()
+    for row in rows:
+        try:
+            return _sesion_lista(row["email"], allow_login=False)
+        except Exception:
+            continue
+
+    if not allow_login:
+        raise RuntimeError("sin sesiones calientes")
+    email = _pick_account()
+    return _sesion_lista(email, allow_login=True)
+
+
+# --------------------------------------------------------------- login OTP
 
 def login(email):
-    """Login espejando _flujo_registro. Prueba hasta 4 proxies distintos."""
-    rt, cid = _creds(email)
+    """OTP re-login. Graph SIN proxy; auth.openai.com con proxy sticky."""
+    rt, cid, _, _ = _creds(email)
     if not rt:
         raise RuntimeError(f"{email}: sin refresh_token en BD")
-
     ultimo_err = None
-    for intento_px in range(4):
+    for _ in range(4):
         proxy_raw = _proxy_asignar()
         purl = _proxy_url(proxy_raw)
         try:
@@ -219,12 +467,12 @@ def login(email):
                 return sw
         except _Validate403 as e:
             ultimo_err = e
-            _log(f"login {email}: validate 403 con proxy "
-                 f"{proxy_raw.split(':')[0] if proxy_raw else '-'}; probando otro")
+            _log(f"login {email}: validate 403 proxy "
+                 f"{(proxy_raw or '-').split(':')[0]}; otro")
             continue
         except Exception as e:
             ultimo_err = e
-            _log(f"login {email} fallo: {str(e)[:100]}")
+            _log(f"login {email} fallo: {str(e)[:120]}")
             continue
     raise ultimo_err or RuntimeError("login agotado")
 
@@ -234,21 +482,19 @@ class _Validate403(Exception):
 
 
 def _login_con_proxy(email, rt, cid, proxy_raw, purl):
-    """Un intento de login completo con un proxy dado. Devuelve SesionWeb."""
-
-    # Graph directo (sin proxy, igual que _flujo_registro usa http proxy?
-    # _flujo_registro usa el proxy para TODO; espejamos)
-    http = httpx.Client(proxy=purl, timeout=30, follow_redirects=True,
-                        headers={"User-Agent": UA})
-
-    tok = http.post("https://login.live.com/oauth20_token.srf",
-                    data={"client_id": cid, "grant_type": "refresh_token",
-                          "refresh_token": rt,
-                          "scope": "offline_access Mail.Read"})
+    # Graph / login.live SIN proxy (fiable)
+    graph = httpx.Client(timeout=30, follow_redirects=True, headers={"User-Agent": UA})
+    tok = graph.post("https://login.live.com/oauth20_token.srf",
+                     data={"client_id": cid, "grant_type": "refresh_token",
+                           "refresh_token": rt,
+                           "scope": "offline_access Mail.Read"})
     if tok.status_code != 200:
         raise RuntimeError(f"refresh_token invalido ({tok.status_code})")
     GH = {"Authorization": "Bearer " + tok.json()["access_token"]}
 
+    # ChatGPT / auth CON proxy
+    http = httpx.Client(proxy=purl, timeout=45, follow_redirects=True,
+                        headers={"User-Agent": UA})
     csrf = http.get("https://chatgpt.com/api/auth/csrf").json().get("csrfToken")
     if not csrf:
         raise RuntimeError("sin csrf")
@@ -261,19 +507,21 @@ def _login_con_proxy(email, rt, cid, proxy_raw, purl):
         raise RuntimeError("sin authorize url")
     http.get(au)
     time.sleep(random.uniform(2, 4))
-    http.get("https://auth.openai.com/api/accounts/email-otp/send",
-             headers={"Referer": "https://auth.openai.com/create-account/password"})
+    send = http.get("https://auth.openai.com/api/accounts/email-otp/send",
+                    headers={"Referer": "https://auth.openai.com/email-verification"})
+    if send.status_code >= 400:
+        raise RuntimeError(f"otp send {send.status_code}")
 
     trigger = time.time()
     cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(trigger - 5))
     otp = None
-    for _ in range(25):
-        time.sleep(6)
+    for _ in range(20):
+        time.sleep(5)
         for fid in ("inbox", "junkemail"):
             try:
-                msgs = http.get(
+                msgs = graph.get(
                     f"https://graph.microsoft.com/v1.0/me/mailFolders/{fid}/messages",
-                    params={"$top": 3, "$orderby": "receivedDateTime desc",
+                    params={"$top": 5, "$orderby": "receivedDateTime desc",
                             "$filter": f"receivedDateTime ge {cutoff}",
                             "$select": "subject,from,body"},
                     headers=GH).json().get("value", [])
@@ -281,19 +529,20 @@ def _login_con_proxy(email, rt, cid, proxy_raw, purl):
                 continue
             for m in msgs:
                 de = m.get("from", {}).get("emailAddress", {}).get("address", "")
-                if "openai" in de.lower():
-                    cuerpo = re.sub(r"<[^>]+>", " ",
-                                    str(m.get("body", {}).get("content", "")))
-                    mm = re.search(r"(^|[^0-9])([0-9]{6})([^0-9]|$)",
-                                   cuerpo + " " + (m.get("subject") or ""))
-                    if mm:
-                        otp = mm.group(2)
+                if "openai" not in de.lower():
+                    continue
+                cuerpo = re.sub(r"<[^>]+>", " ",
+                                str(m.get("body", {}).get("content", "")))
+                mm = re.search(r"(^|[^0-9])([0-9]{6})([^0-9]|$)",
+                               cuerpo + " " + (m.get("subject") or ""))
+                if mm:
+                    otp = mm.group(2)
             if otp:
                 break
         if otp:
             break
     if not otp:
-        raise RuntimeError("OTP no llegado en 150s")
+        raise RuntimeError("OTP no llegado en 100s")
 
     val = http.post("https://auth.openai.com/api/accounts/email-otp/validate",
                     json={"code": otp},
@@ -311,6 +560,23 @@ def _login_con_proxy(email, rt, cid, proxy_raw, purl):
                      else "https://auth.openai.com" + cont)
         except Exception:
             pass
+    # create_account si es signup fresco; ignorar fallo (login existente)
+    try:
+        bd = f"{random.randint(1980, 2002)}-{random.randint(1, 12):02d}-{random.randint(1, 28):02d}"
+        nombre = f"{random.choice(['Alex', 'Sam', 'Jordan'])} {random.choice(['Smith', 'Lee', 'Kim'])}"
+        cre = http.post("https://auth.openai.com/api/accounts/create_account",
+                        json={"name": nombre, "birthdate": bd},
+                        headers={"Accept": "application/json",
+                                 "Content-Type": "application/json",
+                                 "Origin": "https://auth.openai.com",
+                                 "Referer": "https://auth.openai.com/about-you"})
+        if cre.status_code == 200:
+            cont2 = cre.json().get("continue_url", "")
+            if cont2:
+                http.get(cont2 if cont2.startswith("http")
+                         else "https://auth.openai.com" + cont2)
+    except Exception:
+        pass
     time.sleep(2)
 
     ses = http.get("https://chatgpt.com/api/auth/session").json()
@@ -321,10 +587,11 @@ def _login_con_proxy(email, rt, cid, proxy_raw, purl):
     sw = SesionWeb(email)
     sw.at = at
     sw.ts = time.time()
-    sw.proxy_raw = proxy_raw
+    sw.proxy_raw = proxy_raw or ""
     sw.cookies = dict(http.cookies)
     sw.guardar()
-    _log(f"login OK {email} (proxy {proxy_raw.split(':')[0] if proxy_raw else '-'})")
+    _update_at_db(email, at)
+    _log(f"login OK {email} (proxy {(proxy_raw or '-').split(':')[0]})")
     return sw
 
 
@@ -340,7 +607,7 @@ def _invalidar(email, motivo):
         c.execute("UPDATE cuentas SET estado='error', detalle=?, ts_actualizacion=? "
                   "WHERE email=? AND estado='lista'",
                   (motivo[:300],
-                   datetime.datetime.now(datetime.timezone.utc).isoformat(), email))
+                   datetime.datetime.now(timezone.utc).isoformat(), email))
         c.commit()
     finally:
         c.close()
@@ -349,40 +616,92 @@ def _invalidar(email, motivo):
 
 # --------------------------------------------------------------- warmer
 
+def warm_now(n=None):
+    """Calienta hasta n sesiones desde AT de BD. No hace OTP lento."""
+    global _warm_busy
+    n = n or WARM_TARGET
+    with _warm_lock:
+        if _warm_busy:
+            return status_snapshot()
+        _warm_busy = True
+    try:
+        vivas = _sesiones_calientes()
+        need = max(0, n - len(vivas))
+        if need <= 0:
+            return status_snapshot()
+        c = _db()
+        try:
+            rows = c.execute(
+                "SELECT email FROM cuentas WHERE estado='lista' AND access_token IS NOT NULL "
+                "AND access_token!='' ORDER BY ts_registro DESC LIMIT 40"
+            ).fetchall()
+        finally:
+            c.close()
+        warmed = 0
+        for row in rows:
+            if warmed >= need:
+                break
+            email = row["email"]
+            with _mem_lock:
+                if email in _mem_sess and _mem_sess[email].fresca():
+                    continue
+            try:
+                _log(f"warm: probe AT {email}")
+                s = _sesion_lista(email, allow_login=False)
+                warmed += 1
+                _log(f"warm OK {s.email}")
+            except Exception as e:
+                _log(f"warm skip {email}: {str(e)[:100]}")
+        return status_snapshot()
+    finally:
+        _warm_busy = False
+
+
 def _prefetch_loop():
-    backoff = 20
+    backoff = 15
     while True:
         try:
-            with _mem_lock:
-                vivas = sum(1 for s in _mem_sess.values() if s.fresca())
+            vivas = len(_sesiones_calientes())
             if vivas < WARM_TARGET:
-                email = _pick_account()
-                try:
-                    _log(f"warm: preparando sesion {email}")
-                    _sesion_lista(email)
-                    backoff = 20       # exito: resetear backoff
-                except Exception as e:
-                    _log(f"warm fallo {email}: {str(e)[:100]}")
-                    backoff = min(backoff * 2, 600)   # hasta 10 min de pausa
-                    time.sleep(backoff)
-                    continue
-        except Exception:
-            pass
+                before = vivas
+                warm_now(WARM_TARGET)
+                after = len(_sesiones_calientes())
+                if after > before:
+                    backoff = 20
+                elif after == 0 and ALLOW_COLD:
+                    # ultimo recurso: un OTP
+                    try:
+                        email = _pick_account()
+                        _log(f"warm OTP fallback {email}")
+                        _sesion_lista(email, allow_login=True)
+                        backoff = 30
+                    except Exception as e:
+                        _log(f"warm OTP fallo: {str(e)[:100]}")
+                        backoff = min(backoff * 2, 600)
+                else:
+                    backoff = min(backoff * 2, 300)
+        except Exception as e:
+            _log(f"warm loop: {e}")
         time.sleep(backoff)
 
 
 def arrancar_en_hilo():
-    threading.Thread(target=_prefetch_loop, daemon=True).start()
+    threading.Thread(target=_prefetch_loop, daemon=True, name="gw-warmer").start()
+    # kick inmediato
+    threading.Thread(target=lambda: warm_now(WARM_TARGET), daemon=True).start()
 
 
-# --------------------------------------------------------------- parse
+# --------------------------------------------------------------- parse msgs
 
 def _plain(c):
     if isinstance(c, str):
         return c
     if isinstance(c, list):
-        return "\n".join(p.get("text", "") if isinstance(p, dict) else str(p)
-                         for p in c)
+        return "\n".join(
+            p.get("text", "") if isinstance(p, dict) and p.get("type") == "text"
+            else (p.get("text", "") if isinstance(p, dict) else str(p))
+            for p in c if not (isinstance(p, dict) and p.get("type") == "image_url")
+        )
     return str(c or "")
 
 
@@ -403,27 +722,152 @@ def _parse_messages(messages):
     return "\n\n".join(textos[-30:]) or "hello", imgs[:3]
 
 
-def _to_data_uri(src, cli):
+def _to_data_uri(src, S, headers):
     if src.startswith("data:"):
         return src
-    r = cli.get(src)
+    r = S.get(src, headers=headers, timeout=60)
     if r.status_code != 200:
         raise RuntimeError(f"descarga imagen HTTP {r.status_code}")
     mime = r.headers.get("content-type", "image/png").split(";")[0]
     return f"data:{mime};base64,{base64.b64encode(r.content).decode()}"
 
 
+def _upload_image(S, headers, data_uri):
+    """Sube data URI a files API; retorna asset pointer dict."""
+    m = re.match(r"data:([^;]+);base64,(.+)", data_uri, re.S)
+    if not m:
+        raise RuntimeError("data uri invalida")
+    mime, b64 = m.group(1), m.group(2)
+    raw = base64.b64decode(b64)
+    ext = "png" if "png" in mime else "jpg"
+    r = S.post(
+        "https://chatgpt.com/backend-api/files",
+        json={"file_name": f"upload.{ext}", "file_size": len(raw),
+              "use_case": "multimodal", "reset_files": False},
+        headers=headers, timeout=60,
+    )
+    r.raise_for_status()
+    info = r.json()
+    file_id = info.get("file_id") or info.get("id")
+    if info.get("upload_url"):
+        pu = S.put(
+            info["upload_url"], data=raw,
+            headers={"Content-Type": mime, "x-ms-blob-type": "BlockBlob",
+                     "x-ms-version": "2020-04-08", "Origin": "https://chatgpt.com"},
+            timeout=120,
+        )
+        if pu.status_code not in (200, 201):
+            raise RuntimeError(f"put upload {pu.status_code}")
+    S.post(f"https://chatgpt.com/backend-api/files/{file_id}/uploaded",
+           json={}, headers=headers, timeout=60)
+    time.sleep(1.5)
+    return {
+        "content_type": "image_asset_pointer",
+        "asset_pointer": f"file-service://{file_id}",
+        "size_bytes": len(raw),
+        "width": 1024,
+        "height": 1024,
+    }
+
+
 # --------------------------------------------------------------- conversar
 
-def _conversar(sw, texto, uris, conversation_id=None):
-    parts = list(uris) + [texto]
-    if len(parts) == 1:
-        content = {"content_type": "text", "parts": parts}
+def _sentinel_headers(S, headers):
+    config = _pow_config(UA)
+    p_tok = _requirements_token(config)
+    req = S.post(
+        "https://chatgpt.com/backend-api/sentinel/chat-requirements",
+        json={"p": p_tok}, headers=headers, timeout=60,
+    )
+    chat_token = None
+    proofofwork = None
+    if req.status_code == 200:
+        cr = req.json()
+        chat_token = cr.get("token")
+        powm = cr.get("proofofwork") or {}
+        if powm.get("required"):
+            proofofwork = _proof_token(True, powm.get("seed", ""),
+                                       powm.get("difficulty", ""), UA)
     else:
-        content = {"content_type": "multimodal_text", "parts": parts}
+        prep = S.post(
+            "https://chatgpt.com/backend-api/sentinel/chat-requirements/prepare",
+            json={"p": p_tok}, headers=headers, timeout=60,
+        )
+        prep.raise_for_status()
+        pj = prep.json()
+        powm = pj.get("proofofwork") or {}
+        if powm.get("required"):
+            proofofwork = _proof_token(True, powm.get("seed", ""),
+                                       powm.get("difficulty", ""), UA)
+        fin_body = {"prepare_token": pj["prepare_token"]}
+        if proofofwork:
+            fin_body["proofofwork"] = proofofwork
+        fin = S.post(
+            "https://chatgpt.com/backend-api/sentinel/chat-requirements/finalize",
+            json=fin_body, headers=headers, timeout=60,
+        )
+        fin.raise_for_status()
+        chat_token = fin.json().get("token")
+
+    out = {
+        **headers,
+        "openai-sentinel-chat-requirements-token": chat_token or "",
+        "Accept": "text/event-stream",
+    }
+    if proofofwork:
+        out["openai-sentinel-proof-token"] = proofofwork
+    return out
+
+
+def _conversar(sw, texto, pointers, conversation_id=None, system_hints=None):
+    S = sw._cffi()
+    S.get("https://chatgpt.com/", timeout=20)
+    did = S.cookies.get("oai-did") or sw.device_id or str(uuid.uuid4())
+    sw.device_id = did
+    for k, v in S.cookies.items():
+        sw.cookies[k] = v
+    headers = sw.headers_base()
+
+    hints = system_hints or ([] if not pointers else ["picture_v2"])
+    try:
+        S.post(
+            "https://chatgpt.com/backend-api/conversation/init",
+            json={"gizmo_id": None, "requested_default_model": None,
+                  "conversation_id": conversation_id,
+                  "timezone_offset_min": -300,
+                  "system_hints": hints},
+            headers=headers, timeout=30,
+        )
+    except Exception:
+        pass
+
+    sentinel = _sentinel_headers(S, headers)
+    msg_id = str(uuid.uuid4())
+
+    # conduit (opcional)
+    try:
+        pr = S.post(
+            "https://chatgpt.com/backend-api/f/conversation/prepare",
+            json={"model": "auto", "system_hints": hints,
+                  "timezone_offset_min": -300,
+                  "conversation_id": conversation_id,
+                  "message_id": msg_id, "supports_buffering": True},
+            headers={**sentinel, "Accept": "application/json"},
+            timeout=30,
+        )
+        if pr.status_code == 200:
+            conduit = (pr.json() or {}).get("conduit_token")
+            if conduit:
+                sentinel["x-conduit-token"] = conduit
+    except Exception:
+        pass
+
+    parts = list(pointers) + [texto]
+    content = ({"content_type": "text", "parts": parts} if len(parts) == 1
+               else {"content_type": "multimodal_text", "parts": parts})
     payload = {
         "action": "next",
-        "messages": [{"id": str(uuid.uuid4()), "author": {"role": "user"},
+        "messages": [{"id": msg_id, "author": {"role": "user"},
                       "content": content, "metadata": {}}],
         "parent_message_id": str(uuid.uuid4()),
         "model": "auto",
@@ -431,24 +875,32 @@ def _conversar(sw, texto, uris, conversation_id=None):
         "history_and_training_disabled": False,
         "conversation_mode": {"kind": "primary_assistant"},
         "websocket_request_id": str(uuid.uuid4()),
+        "supports_buffering": True,
     }
+    if hints:
+        payload["system_hints"] = hints
     if conversation_id:
         payload["conversation_id"] = conversation_id
-    cli = sw.cliente()
-    r = cli.post("https://chatgpt.com/backend-api/conversation", json=payload,
-                 headers={"Accept": "text/event-stream",
-                          "Referer": "https://chatgpt.com/",
-                          "Origin": "https://chatgpt.com",
-                          "Authorization": f"Bearer {sw.at}"},
-                 timeout=CHAT_TIMEOUT)
-    return cli, r
+
+    last = None
+    for url in (
+        "https://chatgpt.com/backend-api/f/conversation",
+        "https://chatgpt.com/backend-api/conversation",
+    ):
+        r = S.post(url, json=payload, headers=sentinel, timeout=CHAT_TIMEOUT)
+        last = r
+        if r.status_code == 200:
+            return S, headers, r
+        if r.status_code in (401, 403, 429):
+            return S, headers, r
+    return S, headers, last
 
 
-def _iter_ev(r):
-    for raw in r.iter_lines():
-        if not raw or not raw.startswith("data: "):
+def _iter_ev_text(body: str):
+    for raw in body.splitlines():
+        if not raw.startswith("data: "):
             continue
-        d = raw[6:] if isinstance(raw, str) else raw.decode()
+        d = raw[6:]
         if d == "[DONE]":
             break
         try:
@@ -463,20 +915,117 @@ def _iter_ev(r):
 
 def _extraer(ev):
     msg = ev.get("message") or {}
-    if msg.get("author", {}).get("role") != "assistant":
-        return None, [], [], False
+    role = (msg.get("author") or {}).get("role")
+    name = (msg.get("author") or {}).get("name")
     mc = msg.get("content") or {}
-    txt, urls = [], []
-    for p in mc.get("parts", []):
-        if isinstance(p, str):
-            txt.append(p)
-    atts = (msg.get("metadata") or {}).get("attachments") or []
-    for a in atts:
+    txt, urls, ptrs = [], [], []
+    if role in ("assistant", "tool") or name:
+        for p in mc.get("parts", []):
+            if isinstance(p, str):
+                txt.append(p)
+            elif isinstance(p, dict) and p.get("asset_pointer"):
+                ptrs.append(p)
+    for a in (msg.get("metadata") or {}).get("attachments") or []:
         if a.get("url"):
             urls.append(a["url"])
     cum = "".join(txt)
     fin = msg.get("status") == "finished_successfully"
-    return cum, [], urls, fin
+    return cum, ptrs, urls, fin
+
+
+def _download_ptr(S, headers, ptr):
+    ap = ptr.get("asset_pointer") or ""
+    # saltar upload pointers (sediment del input)
+    if ap.startswith("sediment://"):
+        return None
+    fid = ap.split("//")[-1]
+    if not fid or fid.startswith("file-") is False and "file-" not in ap:
+        # file-service://file-xxx
+        if "file-" in ap:
+            fid = "file-" + ap.split("file-")[-1]
+        else:
+            return None
+    rr = S.get(f"https://chatgpt.com/backend-api/files/{fid}/download",
+               headers=headers, timeout=60)
+    if rr.status_code == 200 and rr.content[:2] in (b"\xff\xd8", b"\x89P"):
+        return rr.content
+    if rr.status_code == 200:
+        try:
+            j = rr.json()
+            du = j.get("download_url") or j.get("url")
+            if du:
+                img = S.get(du, headers={"Authorization": headers.get("Authorization", "")},
+                            timeout=90)
+                if img.status_code == 200 and len(img.content) > 2000:
+                    return img.content
+        except Exception:
+            pass
+    # estuary
+    if "estuary" in ap or ap.startswith("http"):
+        img = S.get(ap if ap.startswith("http") else f"https://chatgpt.com/{ap}",
+                    headers=headers, timeout=90)
+        if img.status_code == 200 and len(img.content) > 2000:
+            return img.content
+    return None
+
+
+def _parse_response(S, headers, r):
+    body = r.content
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", errors="replace")
+    prev, urls, ptrs, conv = "", [], [], None
+    for tipo, ev in _iter_ev_text(body):
+        if tipo == "error":
+            raise RuntimeError(json.dumps(ev)[:180])
+        conv = ev.get("conversation_id") or conv
+        msg = ev.get("message") or {}
+        conv = msg.get("conversation_id") or conv
+        cum, ptrs_ev, urls_ev, fin = _extraer(ev)
+        if cum and len(cum) > len(prev):
+            prev = cum
+        for p in ptrs_ev:
+            if p not in ptrs:
+                ptrs.append(p)
+        for u in urls_ev:
+            if u not in urls:
+                urls.append(u)
+        if fin and (prev or ptrs or urls):
+            break
+
+    # poll conversacion si faltan imagenes
+    if conv and not ptrs and not urls:
+        for _ in range(20):
+            time.sleep(3)
+            cr = S.get(f"https://chatgpt.com/backend-api/conversation/{conv}",
+                       headers=headers, timeout=60)
+            if cr.status_code != 200:
+                continue
+            try:
+                data = cr.json()
+            except Exception:
+                continue
+            mapping = data.get("mapping") or {}
+            for node in mapping.values():
+                msg = (node or {}).get("message") or {}
+                cum, ptrs_ev, urls_ev, _ = _extraer({"message": msg})
+                if cum and len(cum) > len(prev):
+                    prev = cum
+                for p in ptrs_ev:
+                    if p not in ptrs:
+                        ptrs.append(p)
+                for u in urls_ev:
+                    if u not in urls:
+                        urls.append(u)
+            if ptrs or urls:
+                break
+
+    # materializar pointers a data-uri / url
+    for p in ptrs:
+        blob = _download_ptr(S, headers, p)
+        if blob:
+            mime = "image/png" if blob[:2] == b"\x89P" else "image/jpeg"
+            urls.append(f"data:{mime};base64,{base64.b64encode(blob).decode()}")
+    return prev, urls, conv
 
 
 # --------------------------------------------------------------- handlers
@@ -488,27 +1037,76 @@ def models():
                      for i in ids]}
 
 
+def _require_warm_or_503():
+    """Si no hay caliente, dispara warm en background y 503 rapido (anti-524)."""
+    if _sesiones_calientes():
+        return
+    # intentar warm sincrono corto desde AT (sin OTP)
+    try:
+        warm_now(1)
+    except Exception:
+        pass
+    if _sesiones_calientes():
+        return
+    if ALLOW_COLD:
+        return
+    from fastapi import HTTPException
+    threading.Thread(target=lambda: warm_now(WARM_TARGET), daemon=True).start()
+    raise HTTPException(
+        503,
+        "gateway frio: calentando sesiones. Reintenta en 10-30s (GET /gw/status).",
+    )
+
+
 def chat(body: dict):
     from fastapi import HTTPException
+    if cffi is None:
+        raise HTTPException(500, "curl_cffi no instalado en el contenedor")
     stream = bool(body.get("stream"))
     email_req = body.get("account_email")
     conv_prev = body.get("conversation_id")
     texto, imgs_urls = _parse_messages(body.get("messages"))
 
+    if not email_req:
+        _require_warm_or_503()
+
     ultimo = None
     for intento in range(4):
         try:
-            sw = _sesion_lista(email_req)
-            cli = sw.cliente()
-            uris = [_to_data_uri(u, cli) for u in imgs_urls]
-            cli, r = _conversar(sw, texto, uris, conv_prev)
+            allow = ALLOW_COLD or bool(email_req)
+            try:
+                sw = _sesion_lista(email_req, allow_login=allow)
+            except Exception as e:
+                if not allow:
+                    _require_warm_or_503()
+                raise
+            S = sw._cffi()
+            headers = sw.headers_base()
+            # asegurar device cookie
+            try:
+                S.get("https://chatgpt.com/", timeout=20)
+                did = S.cookies.get("oai-did") or sw.device_id
+                sw.device_id = did
+                headers = sw.headers_base()
+            except Exception:
+                pass
+
+            pointers = []
+            for u in imgs_urls:
+                uri = _to_data_uri(u, S, headers)
+                pointers.append(_upload_image(S, headers, uri))
+
+            S2, headers2, r = _conversar(sw, texto, pointers, conv_prev)
             if r.status_code == 401:
                 _invalidar(sw.email, "401 conversation")
                 ultimo = "401"
                 continue
             if r.status_code == 403:
-                _invalidar(sw.email, f"403: {r.text[:120]}")
-                ultimo = "403"
+                # no invalidar siempre: puede ser sentinel; reintentar otra
+                ultimo = f"403: {r.text[:120]}"
+                _log(f"403 {sw.email}: {r.text[:100]}")
+                with _mem_lock:
+                    _mem_sess.pop(sw.email, None)
                 continue
             if r.status_code == 429:
                 ultimo = "429"
@@ -517,77 +1115,52 @@ def chat(body: dict):
             if r.status_code != 200:
                 ultimo = f"HTTP {r.status_code}: {r.text[:130]}"
                 continue
+
+            text, urls, conv_out = _parse_response(S2, headers2, r)
             if stream:
-                return _stream(r)
-            return _acumular(r, sw.email)
+                return _stream_fake(text)
+            contenido = text + "".join(f"\n\n![imagen]({u})" for u in urls)
+            return {
+                "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": "gpt-4o",
+                "conversation_id": conv_out,
+                "account_email": sw.email,
+                "choices": [{"index": 0,
+                             "message": {"role": "assistant", "content": contenido},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            }
+        except HTTPException:
+            raise
         except Exception as e:
             ultimo = f"{type(e).__name__}: {e}"
-            _log(f"intento {intento+1} fallo: {ultimo[:140]}")
+            _log(f"intento {intento + 1} fallo: {ultimo[:140]}")
     raise HTTPException(502, f"gateway: {ultimo or 'sin sesiones'}")
 
 
-def _acumular(r, email):
-    from fastapi import HTTPException
-    prev, urls, conv_out, t0 = "", [], None, time.time()
-    for tipo, ev in _iter_ev(r):
-        if tipo == "error":
-            raise HTTPException(502, f"chatgpt: {json.dumps(ev)[:180]}")
-        conv_out = ev.get("conversation_id") or conv_out
-        cum, _, urls_ev, fin = _extraer(ev)
-        if cum and len(cum) > len(prev):
-            prev = cum
-        urls.extend(u for u in urls_ev if u not in urls)
-        if fin and (prev or urls):
-            break
-        if time.time() - t0 > CHAT_TIMEOUT:
-            break
-    contenido = prev + "".join(f"\n\n![imagen]({u})" for u in urls)
-    return {
-        "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
-        "object": "chat.completion",
-        "created": int(time.time()),
-        "model": "gpt-4o",
-        "conversation_id": conv_out,
-        "account_email": email,
-        "choices": [{"index": 0,
-                     "message": {"role": "assistant", "content": contenido},
-                     "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-    }
-
-
-def _stream(r):
+def _stream_fake(text):
     from fastapi.responses import StreamingResponse
     rid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
 
     def gen():
-        prev, t0 = "", time.time()
-        try:
-            for tipo, ev in _iter_ev(r):
-                if tipo == "error":
-                    break
-                cum, _, _, fin = _extraer(ev)
-                if cum and len(cum) > len(prev):
-                    delta = cum[len(prev):]
-                    prev = cum
-                    yield "data: " + json.dumps({
-                        "id": rid, "object": "chat.completion.chunk",
-                        "created": created, "model": "gpt-4o",
-                        "choices": [{"index": 0, "delta": {"content": delta},
-                                     "finish_reason": None}]}) + "\n\n"
-                if fin and prev:
-                    break
-                if time.time() - t0 > CHAT_TIMEOUT:
-                    break
+        chunk = 40
+        for i in range(0, len(text), chunk):
+            delta = text[i:i + chunk]
             yield "data: " + json.dumps({
-                "id": rid, "object": "chat.completion.chunk", "created": created,
-                "model": "gpt-4o",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                "id": rid, "object": "chat.completion.chunk",
+                "created": created, "model": "gpt-4o",
+                "choices": [{"index": 0, "delta": {"content": delta},
+                             "finish_reason": None}],
             }) + "\n\n"
-            yield "data: [DONE]\n\n"
-        except Exception as e:
-            yield f"data: {json.dumps({'error': {'message': str(e)[:180]}})}\n\n"
+        yield "data: " + json.dumps({
+            "id": rid, "object": "chat.completion.chunk", "created": created,
+            "model": "gpt-4o",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }) + "\n\n"
+        yield "data: [DONE]\n\n"
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 
@@ -597,32 +1170,27 @@ def images_generations(body: dict):
     prompt = (body.get("prompt") or "").strip()
     if not prompt:
         raise HTTPException(400, "prompt requerido")
+    _require_warm_or_503()
     urls, ultimo = [], None
     for intento in range(3):
         try:
-            sw = _sesion_lista()
-            _, r = _conversar(sw, f"Please generate one image: {prompt}", [])
+            sw = _sesion_lista(allow_login=ALLOW_COLD)
+            S, headers, r = _conversar(
+                sw, f"Please generate one image: {prompt}", [],
+                system_hints=["picture_v2"],
+            )
             if r.status_code in (401, 403):
-                _invalidar(sw.email, f"{r.status_code} images")
+                if r.status_code == 401:
+                    _invalidar(sw.email, f"{r.status_code} images")
+                ultimo = f"HTTP {r.status_code}"
                 continue
             if r.status_code != 200:
                 ultimo = f"HTTP {r.status_code}"
                 continue
-            prev, t0 = "", time.time()
-            for tipo, ev in _iter_ev(r):
-                if tipo == "error":
-                    raise RuntimeError(json.dumps(ev)[:160])
-                cum, _, urls_ev, fin = _extraer(ev)
-                if cum and len(cum) > len(prev):
-                    prev = cum
-                urls.extend(u for u in urls_ev if u not in urls)
-                if fin and urls:
-                    break
-                if time.time() - t0 > CHAT_TIMEOUT:
-                    break
+            text, urls, _ = _parse_response(S, headers, r)
             if urls:
                 break
-            ultimo = prev[:160] or "sin imagen en respuesta"
+            ultimo = (text or "")[:160] or "sin imagen"
         except Exception as e:
             ultimo = f"{type(e).__name__}: {e}"
     if not urls:

@@ -181,7 +181,8 @@ def registrar_una(job_id):
         return "fallo"
 
     try:
-        r = _flujo_registro(email, cuenta["refresh_token"], cuenta["client_id"], proxy)
+        r = _flujo_registro(email, cuenta["refresh_token"], cuenta["client_id"],
+                            proxy, proxy_crudo=proxy_crudo)
     except Exception as e:
         return fallar(f"{type(e).__name__}: {e}")
 
@@ -203,20 +204,24 @@ def registrar_una(job_id):
     return "ok"
 
 
-def _flujo_registro(email, refresh_token, client_id, proxy):
-    """Todo el flujo probado: refresh token -> signin -> OTP por Graph ->
-    validate -> create_account -> callback -> session."""
-    http = httpx.Client(proxies=proxy, timeout=30, follow_redirects=True,
-                        headers={"User-Agent": UA})
+def _flujo_registro(email, refresh_token, client_id, proxy, proxy_crudo=None):
+    """refresh token -> signin -> OTP (Graph SIN proxy) -> validate -> session.
 
-    tok = http.post("https://login.live.com/oauth20_token.srf",
-                    data={"client_id": client_id, "grant_type": "refresh_token",
-                          "refresh_token": refresh_token,
-                          "scope": "offline_access Mail.Read"})
+    proxy: URL httpx (http://user:pass@ip:port) para auth.openai.com / chatgpt.
+    proxy_crudo: ip:port:user:pass para persistir en gw_sess.
+    """
+    # Graph / login.live directo (sin proxy): OTP fiable
+    graph = httpx.Client(timeout=30, follow_redirects=True, headers={"User-Agent": UA})
+    tok = graph.post("https://login.live.com/oauth20_token.srf",
+                     data={"client_id": client_id, "grant_type": "refresh_token",
+                           "refresh_token": refresh_token,
+                           "scope": "offline_access Mail.Read"})
     if tok.status_code != 200:
         return {"error": f"refresh_token invalido ({tok.status_code})"}
-    graph_tok = tok.json()["access_token"]
-    GH = {"Authorization": "Bearer " + graph_tok}
+    GH = {"Authorization": "Bearer " + tok.json()["access_token"]}
+
+    http = httpx.Client(proxy=proxy, timeout=45, follow_redirects=True,
+                        headers={"User-Agent": UA})
 
     csrf = http.get("https://chatgpt.com/api/auth/csrf").json().get("csrfToken")
     if not csrf:
@@ -232,20 +237,20 @@ def _flujo_registro(email, refresh_token, client_id, proxy):
     time.sleep(random.uniform(2, 4))
 
     send = http.get("https://auth.openai.com/api/accounts/email-otp/send",
-                    headers={"Referer": "https://auth.openai.com/create-account/password"})
+                    headers={"Referer": "https://auth.openai.com/email-verification"})
     if send.status_code >= 400:
         return {"error": f"otp send {send.status_code}"}
 
     trigger = time.time()
     cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(trigger - 5))
     otp = None
-    for _ in range(10):
-        time.sleep(6)
+    for _ in range(16):
+        time.sleep(5)
         for fid in ("inbox", "junkemail"):
             try:
-                msgs = http.get(
+                msgs = graph.get(
                     f"https://graph.microsoft.com/v1.0/me/mailFolders/{fid}/messages",
-                    params={"$top": 3, "$orderby": "receivedDateTime desc",
+                    params={"$top": 5, "$orderby": "receivedDateTime desc",
                             "$filter": f"receivedDateTime ge {cutoff}",
                             "$select": "subject,from,body"},
                     headers=GH).json().get("value", [])
@@ -292,12 +297,11 @@ def _flujo_registro(email, refresh_token, client_id, proxy):
     at = ses.get("accessToken", "")
     if not at:
         return {"error": "sesion vacia"}
-    # congelar sesion ganadora para el gateway (mismo cliente/proxy/cookies)
     try:
         chatgateway.guardar_sesion_post_registro(
-            email, at, dict(http.cookies), proxy)
-    except Exception:
-        pass
+            email, at, dict(http.cookies), proxy_crudo or proxy)
+    except Exception as e:
+        print(f"[registro] guardar_sesion fallo: {e}", flush=True)
     return {"access_token": at, "detalle": nombre}
 
 # ---------------------------------------------------------------- endpoints
@@ -344,22 +348,15 @@ def gw_models(authorization: Optional[str] = Header(None)):
 def gw_status(x_admin_token: Optional[str] = Header(None)):
     """Estado del gateway: sesiones calientes en memoria y en disco."""
     chequear_token(x_admin_token)
-    mem = [{"email": e, "edad_min": round((time.time() - s.ts) / 60, 1)}
-           for e, s in chatgateway._mem_sess.items()]
-    disk = []
-    try:
-        for fn in os.listdir(chatgateway.SESS_DIR):
-            try:
-                d = json.load(open(os.path.join(chatgateway.SESS_DIR, fn),
-                                   encoding="utf-8"))
-                disk.append({"email": d.get("email"), "edad_horas":
-                             round((time.time() - d.get("ts", 0)) / 3600, 1)})
-            except Exception:
-                pass
-    except FileNotFoundError:
-        pass
-    return {"memoria": mem, "disco": disk,
-            "objetivo_calientes": chatgateway.WARM_TARGET}
+    return chatgateway.status_snapshot()
+
+
+@app.post("/gw/warm")
+def gw_warm(body: dict = None, x_admin_token: Optional[str] = Header(None)):
+    """Fuerza calentamiento desde access_token de cuentas lista (sin OTP lento)."""
+    chequear_token(x_admin_token)
+    n = int((body or {}).get("n", chatgateway.WARM_TARGET))
+    return chatgateway.warm_now(n)
 
 
 @app.post("/accounts/import")
