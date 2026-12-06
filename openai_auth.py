@@ -175,9 +175,15 @@ def _login_once(email: str, GH: dict, proxy_raw: Optional[str],
     S = _cffi_session(proxy_raw)
     home = S.get("https://chatgpt.com/", timeout=30)
     if home.status_code >= 400:
+        # 403/429 de chatgpt.com casi siempre = IP/proxy quemado → rotar
         raise RuntimeError(f"chatgpt home {home.status_code}")
 
-    csrf_r = S.get("https://chatgpt.com/api/auth/csrf", timeout=20)
+    csrf_r = S.get(
+        "https://chatgpt.com/api/auth/csrf",
+        headers={"User-Agent": UA, "Accept": "application/json",
+                 "Referer": "https://chatgpt.com/"},
+        timeout=20,
+    )
     try:
         csrf = csrf_r.json().get("csrfToken")
     except Exception:

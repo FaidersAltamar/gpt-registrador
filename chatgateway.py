@@ -303,6 +303,20 @@ def _proxy_asignar():
         c.close()
 
 
+def _proxy_matar(raw, motivo=""):
+    """Marca proxy muerto (403/timeout chatgpt)."""
+    if not raw:
+        return
+    try:
+        c = _db()
+        c.execute("UPDATE proxies SET vivo=0 WHERE proxy=?", (raw,))
+        c.commit()
+        c.close()
+        _log(f"proxy muerto {(raw or '').split(':')[0]} {motivo}"[:120])
+    except Exception:
+        pass
+
+
 def _update_at_db(email, at):
     c = _db()
     try:
@@ -604,37 +618,48 @@ def _sesion_para_imagen(excluir=None, allow_login=False):
 # --------------------------------------------------------------- login OTP
 
 def login(email):
-    """OTP re-login via curl_cffi + pool de proxies vivos."""
+    """OTP re-login via curl_cffi + pool de proxies vivos (reintenta si proxy 403)."""
     rt, cid, _, _ = _creds(email)
     if not rt:
         raise RuntimeError(f"{email}: sin refresh_token en BD")
-    # alimentar pool
-    try:
-        c = _db()
-        pool = [r["proxy"] for r in c.execute(
-            "SELECT proxy FROM proxies WHERE vivo=1 ORDER BY usos ASC, RANDOM() LIMIT 25"
-        ).fetchall()]
-        c.close()
-        openai_auth.set_proxy_pool(pool)
-    except Exception:
-        pass
-    proxy_raw = _proxy_asignar()
-    r = openai_auth.login_or_register(
-        email, rt, cid, proxy_raw=proxy_raw, crear_cuenta=False)
-    if r.get("error"):
-        raise RuntimeError(r["error"])
-    sw = SesionWeb(email)
-    sw.at = r["access_token"]
-    sw.ts = time.time()
-    sw.proxy_raw = r.get("proxy_raw") or proxy_raw or ""
-    sw.cookies = r.get("cookies") or {}
-    sw.img_until = 0
-    sw.guardar()
-    _update_at_db(email, sw.at)
-    with _img_ex_lock:
-        _img_exhausted.pop(email, None)
-    _log(f"login OK {email} (proxy={(sw.proxy_raw or 'direct').split(':')[0]})")
-    return sw
+    ultimo = None
+    for intento in range(4):
+        try:
+            c = _db()
+            pool = [r["proxy"] for r in c.execute(
+                "SELECT proxy FROM proxies WHERE vivo=1 "
+                "ORDER BY usos ASC, RANDOM() LIMIT 25"
+            ).fetchall()]
+            c.close()
+            openai_auth.set_proxy_pool(pool)
+        except Exception:
+            pool = []
+        proxy_raw = _proxy_asignar()
+        r = openai_auth.login_or_register(
+            email, rt, cid, proxy_raw=proxy_raw, crear_cuenta=False)
+        if not r.get("error"):
+            sw = SesionWeb(email)
+            sw.at = r["access_token"]
+            sw.ts = time.time()
+            sw.proxy_raw = r.get("proxy_raw") or proxy_raw or ""
+            sw.cookies = r.get("cookies") or {}
+            sw.img_until = 0
+            sw.guardar()
+            _update_at_db(email, sw.at)
+            with _img_ex_lock:
+                _img_exhausted.pop(email, None)
+            _log(f"login OK {email} (proxy={(sw.proxy_raw or 'direct').split(':')[0]})")
+            return sw
+        ultimo = r.get("error") or "login fallo"
+        low = ultimo.lower()
+        if any(x in low for x in ("home 403", "home 429", "proxy", "timeout", "ssl")):
+            # matar el proxy primario usado en el intento
+            _proxy_matar(proxy_raw, ultimo[:60])
+            # si el error menciona otro proxy fallido, no pasa nada
+            continue
+        # OTP / validate / refresh_token: no reintentar en loop
+        break
+    raise RuntimeError(ultimo or "login agotado")
 
 
 def _invalidar(email, motivo):

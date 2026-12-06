@@ -219,26 +219,38 @@ def registrar_una(job_id):
 
 
 def _flujo_registro(email, refresh_token, client_id, proxy, proxy_crudo=None):
-    """Registro via curl_cffi + pool de proxies (Graph sin proxy)."""
-    _cargar_pool_proxies_auth()
-    r = openai_auth.login_or_register(
-        email, refresh_token, client_id,
-        proxy_raw=proxy_crudo,
-        crear_cuenta=True,
-    )
-    if r.get("error"):
-        return r
-    try:
-        chatgateway.guardar_sesion_post_registro(
-            email, r["access_token"], r.get("cookies") or {},
-            r.get("proxy_raw") or proxy_crudo or "")
-    except Exception as e:
-        print(f"[registro] guardar_sesion fallo: {e}", flush=True)
-    return {
-        "access_token": r["access_token"],
-        "detalle": r.get("detalle", ""),
-        "proxy_raw": r.get("proxy_raw") or proxy_crudo or "",
-    }
+    """Registro via curl_cffi + pool de proxies (Graph sin proxy).
+    Reintenta con otro proxy si chatgpt.com responde 403/429."""
+    ultimo = None
+    used = proxy_crudo
+    for intento in range(3):
+        _cargar_pool_proxies_auth()
+        if intento > 0:
+            used = proxy_libre(db())
+        r = openai_auth.login_or_register(
+            email, refresh_token, client_id,
+            proxy_raw=used,
+            crear_cuenta=True,
+        )
+        if not r.get("error"):
+            try:
+                chatgateway.guardar_sesion_post_registro(
+                    email, r["access_token"], r.get("cookies") or {},
+                    r.get("proxy_raw") or used or "")
+            except Exception as e:
+                print(f"[registro] guardar_sesion fallo: {e}", flush=True)
+            return {
+                "access_token": r["access_token"],
+                "detalle": r.get("detalle", ""),
+                "proxy_raw": r.get("proxy_raw") or used or "",
+            }
+        ultimo = r.get("error") or "registro fallo"
+        low = ultimo.lower()
+        if used and any(x in low for x in ("home 403", "home 429", "timeout", "ssl")):
+            marcar_proxy(used, False, ultimo[:80])
+            continue
+        break
+    return {"error": ultimo or "registro agotado"}
 
 # ---------------------------------------------------------------- endpoints
 
