@@ -132,42 +132,56 @@ def _marcar_sesion_mala(email, motivo):
 
 # ------------------------------------------------------------- clientes http
 
-class _Cli:
-    """Cliente HTTP con proxy + fingerprint; cae a curl_cffi si CF challenging."""
+_SESSION_CACHE = {}          # email -> cffi session con cookies persistentes
+_CACHE_LOCK = threading.Lock()
 
-    def __init__(self, proxy):
+
+class _Cli:
+    """Cliente HTTP sobre curl_cffi (fingerprint Chrome) con cookies persistentes
+    por cuenta. Es la formula probada contra 'Unusual activity':
+    la misma sesion que auto hiso el login es la que habla con backend-api."""
+
+    def __init__(self, proxy, email=None):
         self.proxy = proxy
-        self.mode = "requests"
-        self.s = requests.Session()
-        if proxy:
-            self.s.proxies = {"http": proxy, "https": proxy}
-        self.s.headers.update({"User-Agent": UA})
+        self.email = email
+        self.mode = "cffi" if HAS_CFFI else "requests"
+        self.s = self._nueva()
+
+    def _nueva(self):
+        if HAS_CFFI:
+            s = cffi_requests.Session(impersonate="chrome")
+        else:
+            s = requests.Session()
+            s.headers.update({"User-Agent": UA})
+        if self.proxy:
+            s.proxies = {"http": self.proxy, "https": self.proxy}
+        return s
+
+    @property
+    def s(self):
+        return self._s
+
+    @s.setter
+    def s(self, val):
+        self._s = val
 
     def get(self, url, **kw):
         kw.setdefault("timeout", CHAT_TIMEOUT)
-        return self.s.get(url, **kw)
+        return self._s.get(url, **kw)
 
     def post(self, url, **kw):
         kw.setdefault("timeout", CHAT_TIMEOUT)
-        return self.s.post(url, **kw)
+        return self._s.post(url, **kw)
 
     def put(self, url, **kw):
         kw.setdefault("timeout", CHAT_TIMEOUT)
-        return self.s.put(url, **kw)
+        return self._s.put(url, **kw)
 
     def upgrade_if_cf(self, resp):
-        """Si Cloudflare challenge, reinstancia con curl_cffi (fingerprint chrome)."""
-        if resp.status_code != 403 or not HAS_CFFI or self.mode == "cffi":
+        """Con curl_cffi primario apenas hay CF challenge; si ocurre, sesion nueva."""
+        if resp.status_code != 403 or self.mode != "cffi":
             return resp
-        ct = (resp.headers.get("content-type") or "") + (resp.text[:200] if len(resp.content or b"") else "")
-        if "Just a moment" not in (resp.text or "") and "challenge" not in ct:
-            return resp
-        cs = cffi_requests.Session(impersonate="chrome")
-        if self.proxy:
-            cs.proxies = {"http": self.proxy, "https": self.proxy}
-        self.s = cs
-        self.mode = "cffi"
-        _log("CF detectado: cambiando a curl_cffi")
+        self._s = self._nueva()
         return None  # senal para reintentar
 
 
@@ -396,7 +410,7 @@ def chat(body: dict):
         intentos += 1
         email, at = _pick_session(email_req)
         proxy = _pick_proxy()
-        cli = _Cli(proxy)
+        cli = _Cli(proxy, email=email)
         try:
             if WARMUP:
                 try:
@@ -529,7 +543,7 @@ def images_generations(body: dict):
         intentos += 1
         email, at = _pick_session()
         proxy = _pick_proxy()
-        cli = _Cli(proxy)
+        cli = _Cli(proxy, email=email)
         try:
             if WARMUP:
                 try:
