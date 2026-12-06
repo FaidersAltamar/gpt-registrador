@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 import auto_worker
 import proxy_miner
 import janitor
+import chatgateway
 
 APP_TOKEN = os.environ.get("ADMIN_TOKEN", "reg_admin_DEFAULTCAMBIAME")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -303,6 +304,34 @@ def arranque():
 @app.get("/")
 def raiz():
     return {"svc": "registrador", "docs": "/docs"}
+
+
+# ------------------------------------------- gateway IA (estilo OpenAI)
+
+@app.post("/v1/chat/completions")
+def gw_chat(body: dict, authorization: Optional[str] = Header(None)):
+    # Auth opcional: Bearer <ADMIN_TOKEN> o X-Admin-Token si viene
+    tok = authorization.replace("Bearer ", "").strip() if authorization else None
+    if APP_TOKEN and tok != APP_TOKEN:
+        # permitir tambien X-Admin-Token via body fallback
+        raise HTTPException(401, "Bearer token invalido")
+    return chatgateway.chat(body)
+
+
+@app.post("/v1/images/generations")
+def gw_images(body: dict, authorization: Optional[str] = Header(None)):
+    tok = authorization.replace("Bearer ", "").strip() if authorization else None
+    if APP_TOKEN and tok != APP_TOKEN:
+        raise HTTPException(401, "Bearer token invalido")
+    return chatgateway.images_generations(body)
+
+
+@app.get("/v1/models")
+def gw_models(authorization: Optional[str] = Header(None)):
+    tok = authorization.replace("Bearer ", "").strip() if authorization else None
+    if APP_TOKEN and tok != APP_TOKEN:
+        raise HTTPException(401, "Bearer token invalido")
+    return chatgateway.models()
 
 
 @app.post("/accounts/import")
