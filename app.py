@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 
 import auto_worker
 import proxy_miner
+import janitor
 
 APP_TOKEN = os.environ.get("ADMIN_TOKEN", "reg_admin_DEFAULTCAMBIAME")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -430,6 +431,17 @@ def arranque_loops():
         proxy_miner.arrancar_en_hilo()
     except Exception as e:
         print(f"[startup] proxy_miner no arranco: {e}", flush=True)
+    try:
+        janitor.arrancar_en_hilo()
+    except Exception as e:
+        print(f"[startup] janitor no arranco: {e}", flush=True)
+
+
+@app.get("/janitor/status")
+def janitor_status(x_admin_token: Optional[str] = Header(None)):
+    """Reporte del ultimo barrido de limpieza."""
+    chequear_token(x_admin_token)
+    return {"activo": True, **janitor.REPORT}
 
 
 @app.get("/auto/status")
