@@ -212,9 +212,9 @@ class SesionWeb:
         if not rt:
             raise RuntimeError(f"{self.email}: sin refresh_token en BD")
 
-        # asignar proxy pegajoso
-        if not self.proxy_raw:
-            self.proxy_raw = _proxy_asignar(self.email)
+        # asignar proxy FRESCO en cada intento (la ruleta de proxies públicos
+        # quema muchos ante auth.openai.com; reintentar con otro)
+        self.proxy_raw = _proxy_asignar(self.email)
 
         # 1) Graph token (lectura de buzón; va directo, sin proxy)
         gat = requests.post("https://login.live.com/oauth20_token.srf", data={
