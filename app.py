@@ -480,3 +480,49 @@ def auto_config(body: dict, x_admin_token: Optional[str] = Header(None)):
         "stock_minimo": auto_worker.STOCK_MINIMO,
         "max_proxies_vivos": proxy_miner.MINER_MAX_LIVE,
     }
+
+
+@app.post("/tokens/import")
+def importar_tokens(body: dict, x_admin_token: Optional[str] = Header(None)):
+    """Sube PATs de GitHub al volumen del VPS para el miner de proxies.
+
+    Body: {"tokens": "ghp_xxx\nghp_yyy..."} o {"tokens": ["ghp_...", ...]}
+    Se fusionan con lo ya guardado (sin duplicados). Quedan SOLO en
+    DATA_DIR/github_tokens.txt dentro del VPS (nunca en el repo).
+    """
+    chequear_token(x_admin_token)
+    bruto = body.get("tokens", "")
+    if isinstance(bruto, list):
+        bruto = "\n".join(str(t) for t in bruto)
+    nuevos = 0
+    existentes = []
+    ruta = proxy_miner.TOKENS_FILE
+    if os.path.isfile(ruta):
+        for ln in open(ruta, encoding="utf-8", errors="replace"):
+            t = ln.strip()
+            if t and not t.startswith("#"):
+                existentes.append(t)
+    ya = set(existentes)
+    for ln in bruto.splitlines():
+        t = ln.strip()
+        if t and t.startswith(("ghp_", "github_pat_")) and t not in ya:
+            existentes.append(t)
+            ya.add(t)
+            nuevos += 1
+    os.makedirs(os.path.dirname(ruta), exist_ok=True)
+    with open(ruta, "w", encoding="utf-8") as f:
+        f.write("\n".join(existentes) + ("\n" if existentes else ""))
+    return {"total_guardados": len(existentes), "agregados": nuevos,
+            "ruta": ruta}
+
+
+@app.get("/tokens/count")
+def contar_tokens(x_admin_token: Optional[str] = Header(None)):
+    """Cuantos PATs tiene el miner cargados (sin mostrar valores)."""
+    chequear_token(x_admin_token)
+    n = 0
+    if os.path.isfile(proxy_miner.TOKENS_FILE):
+        for ln in open(proxy_miner.TOKENS_FILE, encoding="utf-8", errors="replace"):
+            if ln.strip().startswith(("ghp_", "github_pat_")):
+                n += 1
+    return {"tokens": n, "ruta": proxy_miner.TOKENS_FILE}
