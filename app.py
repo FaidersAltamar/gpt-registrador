@@ -412,3 +412,70 @@ def listar_proxies(x_admin_token: Optional[str] = Header(None)):
     filas = [dict(r) for r in c.execute("SELECT * FROM proxies LIMIT 200")]
     c.close()
     return filas
+
+
+# ------------------------------------------------------- loops automaticos
+
+@app.on_event("startup")
+def arranque_loops():
+    """Arranca miner de proxies + worker de creacion automatica."""
+    try:
+        import auto_worker
+        auto_worker.arrancar_en_hilo()
+    except Exception as e:
+        print(f"[startup] auto_worker no arranco: {e}", flush=True)
+    try:
+        import proxy_miner
+        proxy_miner.arrancar_en_hilo()
+    except Exception as e:
+        print(f"[startup] proxy_miner no arranco: {e}", flush=True)
+
+
+@app.get("/auto/status")
+def auto_status(x_admin_token: Optional[str] = Header(None)):
+    """Estado de los loops automaticos (miner + worker)."""
+    chequear_token(x_admin_token)
+    c = db()
+    por_estado = {r["estado"]: r["t"] for r in
+                  c.execute("SELECT estado, COUNT(*) t FROM cuentas GROUP BY estado")}
+    n_prox_vivos = c.execute("SELECT COUNT(*) t FROM proxies WHERE vivo=1").fetchone()["t"]
+    n_prox_total = c.execute("SELECT COUNT(*) t FROM proxies").fetchone()["t"]
+    job_activo = c.execute(
+        "SELECT id, cantidad, ok, fallo, creado FROM jobs WHERE estado='corriendo'").fetchone()
+    c.close()
+    return {
+        "auto_worker": {
+            "activo": True,
+            "batch": auto_worker.AUTO_BATCH,
+            "intervalo_seg": auto_worker.AUTO_CHECK_INTERVAL,
+            "ttl_sesion_dias": auto_worker.SESSION_TTL_DIAS,
+            "stock_minimo": auto_worker.STOCK_MINIMO,
+        },
+        "proxy_miner": {"activo": True, "max_vivos": proxy_miner.MINER_MAX_LIVE},
+        "cuentas": por_estado,
+        "proxies": {"vivos": n_prox_vivos, "total": n_prox_total},
+        "job_en_curso": dict(job_activo) if job_activo else None,
+    }
+
+
+@app.post("/auto/config")
+def auto_config(body: dict, x_admin_token: Optional[str] = Header(None)):
+    """Ajusta parametros del worker automatico en caliente."""
+    chequear_token(x_admin_token)
+    if "batch" in body:
+        auto_worker.AUTO_BATCH = max(1, int(body["batch"]))
+    if "intervalo" in body:
+        auto_worker.AUTO_CHECK_INTERVAL = max(30, int(body["intervalo"]))
+    if "ttl_dias" in body:
+        auto_worker.SESSION_TTL_DIAS = max(1, int(body["ttl_dias"]))
+    if "stock_minimo" in body:
+        auto_worker.STOCK_MINIMO = max(0, int(body["stock_minimo"]))
+    if "max_proxies_vivos" in body:
+        proxy_miner.MINER_MAX_LIVE = max(50, int(body["max_proxies_vivos"]))
+    return {
+        "batch": auto_worker.AUTO_BATCH,
+        "intervalo_seg": auto_worker.AUTO_CHECK_INTERVAL,
+        "ttl_sesion_dias": auto_worker.SESSION_TTL_DIAS,
+        "stock_minimo": auto_worker.STOCK_MINIMO,
+        "max_proxies_vivos": proxy_miner.MINER_MAX_LIVE,
+    }
