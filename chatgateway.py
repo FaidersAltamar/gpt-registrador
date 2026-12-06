@@ -204,12 +204,37 @@ def _sesion_lista(email=None):
 
 
 def login(email):
-    """Login espejando _flujo_registro (httpx, mismo orden de llamadas)."""
+    """Login espejando _flujo_registro. Prueba hasta 4 proxies distintos."""
     rt, cid = _creds(email)
     if not rt:
         raise RuntimeError(f"{email}: sin refresh_token en BD")
-    proxy_raw = _proxy_asignar()
-    purl = _proxy_url(proxy_raw)
+
+    ultimo_err = None
+    for intento_px in range(4):
+        proxy_raw = _proxy_asignar()
+        purl = _proxy_url(proxy_raw)
+        try:
+            sw = _login_con_proxy(email, rt, cid, proxy_raw, purl)
+            if sw:
+                return sw
+        except _Validate403 as e:
+            ultimo_err = e
+            _log(f"login {email}: validate 403 con proxy "
+                 f"{proxy_raw.split(':')[0] if proxy_raw else '-'}; probando otro")
+            continue
+        except Exception as e:
+            ultimo_err = e
+            _log(f"login {email} fallo: {str(e)[:100]}")
+            continue
+    raise ultimo_err or RuntimeError("login agotado")
+
+
+class _Validate403(Exception):
+    pass
+
+
+def _login_con_proxy(email, rt, cid, proxy_raw, purl):
+    """Un intento de login completo con un proxy dado. Devuelve SesionWeb."""
 
     # Graph directo (sin proxy, igual que _flujo_registro usa http proxy?
     # _flujo_registro usa el proxy para TODO; espejamos)
@@ -275,7 +300,7 @@ def login(email):
                     headers={"Accept": "application/json",
                              "Referer": "https://auth.openai.com/email-verification"})
     if val.status_code != 200:
-        raise RuntimeError(f"validate {val.status_code}")
+        raise _Validate403(f"validate {val.status_code}")
     try:
         cont = val.json().get("continue_url", "")
     except Exception:
