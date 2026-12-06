@@ -190,7 +190,7 @@ def _sesion_lista(email=None):
             with _mem_lock:
                 _mem_sess[email] = s
             return s
-        s.login()
+        s = login(email)
         with _mem_lock:
             _mem_sess[s.email] = s
         return s
