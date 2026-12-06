@@ -30,7 +30,7 @@ TOKENS_FILE = os.environ.get("GITHUB_TOKENS_FILE", os.path.join(DATA_DIR, "githu
 
 MINER_CYCLE_SLEEP = int(os.getenv("MINER_CYCLE_SLEEP", "180") or "180")
 MINER_MAX_LIVE = int(os.getenv("MINER_MAX_LIVE", "500") or "500")
-MINER_REVIVE_INTERVAL = int(os.getenv("MINER_REVIVE_INTERVAL", "6") * 3600)
+MINER_REVIVE_INTERVAL = int(os.getenv("MINER_REVIVE_INTERVAL", "6")) * 3600
 
 SEEDS = [
     "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/all.txt",
