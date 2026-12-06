@@ -1234,9 +1234,10 @@ def chat(body: dict):
         try:
             allow = ALLOW_COLD or bool(email_req)
             try:
-                if email_req:
+                if email_req and email_req not in usados:
                     sw = _sesion_lista(email_req, allow_login=allow)
                 elif quiere_img:
+                    # tras cupo/fallo de account_email, rota a otra con cupo
                     sw = _sesion_para_imagen(excluir=usados, allow_login=allow)
                 else:
                     sw = _sesion_lista(None, allow_login=allow)
