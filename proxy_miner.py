@@ -338,11 +338,20 @@ def ciclo_mine():
     log(f"semillas: {len(candidatos)} candidatos extraidos")
 
     if PATS:
-        q = random.choice(DORKS)
-        try:
-            r = gh_get(f"https://api.github.com/search/code?q={quote_plus(q)}&page=1&per_page=100&sort=indexed")
-            if r is not None and r.status_code == 200:
-                for it in (r.json().get("items") or [])[:30]:
+        # barra varios dorks por ciclo (rotando; el orden cambia con random.sample)
+        n_dorks = int(os.getenv("MINER_DORKS_POR_CICLO", "6") or "6")
+        elegidos = random.sample(DORKS, min(n_dorks, len(DORKS)))
+        max_arch = int(os.getenv("MINER_ARCHIVOS_POR_DORK", "40") or "40")
+        for qi, q in enumerate(elegidos):
+            try:
+                r = gh_get(f"https://api.github.com/search/code?q={quote_plus(q)}"
+                           f"&page=1&per_page=100&sort=indexed&order=desc")
+                if r is None or r.status_code != 200:
+                    log(f"code dork {qi+1}/{len(elegidos)} '{q[:40]}' -> HTTP {getattr(r, 'status_code', 'ERR')}")
+                    continue
+                items = (r.json().get("items") or [])[:max_arch]
+                hallados = 0
+                for it in items:
                     hu = it.get("html_url") or ""
                     m = re.match(r"https://github.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)", hu)
                     if not m:
@@ -351,11 +360,15 @@ def ciclo_mine():
                     try:
                         rr = requests.get(raw, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
                         if rr.status_code == 200:
-                            candidatos.extend(extract(rr.text[:300000]))
+                            ext = extract(rr.text[:300000])
+                            if ext:
+                                candidatos.extend(ext)
+                                hallados += len(ext)
                     except Exception:
                         continue
-        except Exception:
-            pass
+                log(f"code dork {qi+1}/{len(elegidos)} '{q[:40]}' -> {len(items)} archivos, {hallados} creds")
+            except Exception as e:
+                log(f"code dork '{q[:40]}' excepcion: {e}")
     else:
         log("sin GITHUB_TOKENS: solo modo semillas")
 
