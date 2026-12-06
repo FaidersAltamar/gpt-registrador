@@ -292,6 +292,12 @@ def _flujo_registro(email, refresh_token, client_id, proxy):
     at = ses.get("accessToken", "")
     if not at:
         return {"error": "sesion vacia"}
+    # congelar sesion ganadora para el gateway (mismo cliente/proxy/cookies)
+    try:
+        chatgateway.guardar_sesion_post_registro(
+            email, at, dict(http.cookies), proxy)
+    except Exception:
+        pass
     return {"access_token": at, "detalle": nombre}
 
 # ---------------------------------------------------------------- endpoints
