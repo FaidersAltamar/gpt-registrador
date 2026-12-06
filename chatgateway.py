@@ -327,20 +327,31 @@ class SesionWeb:
         }
 
     def probe_ok(self):
-        """Valida AT con /me. True si vivo."""
-        try:
-            S = self._cffi()
-            S.get("https://chatgpt.com/", timeout=20)
-            did = S.cookies.get("oai-did") or self.device_id or str(uuid.uuid4())
-            self.device_id = did
-            for k, v in S.cookies.items():
-                self.cookies[k] = v
-            r = S.get("https://chatgpt.com/backend-api/me",
-                      headers=self.headers_base(), timeout=25)
-            return r.status_code == 200
-        except Exception as e:
-            _log(f"probe {self.email}: {e}")
-            return False
+        """Valida AT con /me. Sin proxy primero (AT basta); si falla, con proxy."""
+        original = self.proxy_raw or ""
+        intents = [""]
+        if original:
+            intents.append(original)
+        last_err = None
+        for px in intents:
+            try:
+                self.proxy_raw = px
+                S = self._cffi()
+                S.get("https://chatgpt.com/", timeout=20)
+                did = S.cookies.get("oai-did") or self.device_id or str(uuid.uuid4())
+                self.device_id = did
+                for k, v in S.cookies.items():
+                    self.cookies[k] = v
+                r = S.get("https://chatgpt.com/backend-api/me",
+                          headers=self.headers_base(), timeout=25)
+                if r.status_code == 200:
+                    return True  # deja proxy_raw = px que funciono
+            except Exception as e:
+                last_err = e
+        self.proxy_raw = original
+        if last_err:
+            _log(f"probe {self.email}: {last_err}")
+        return False
 
 
 def _sesiones_calientes():
