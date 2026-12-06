@@ -539,14 +539,18 @@ def _sesion_lista(email=None, allow_login=True):
     return _sesion_lista(email, allow_login=True)
 
 
-def _candidatos_imagen(excluir=None):
-    """Emails preferidos para gen de imagen: calientes con cupo, luego lista nueva."""
+def _candidatos_imagen(excluir=None, solo_calientes=True):
+    """Emails para gen de imagen. Por defecto SOLO memoria caliente (anti-524)."""
     excluir = set(excluir or [])
     out = []
-    for s in _sesiones_calientes():
-        if s.email not in excluir and _img_disponible(s.email):
-            out.append(s.email)
-    # disco
+    vivas = [s for s in _sesiones_calientes()
+             if s.email not in excluir and _img_disponible(s.email)]
+    # mas nuevas primero (mas chance de cupo free intacto)
+    vivas.sort(key=lambda s: s.ts, reverse=True)
+    out.extend(s.email for s in vivas)
+    if solo_calientes:
+        return out
+    # disco ya probeado (sin re-login lento)
     try:
         for fn in os.listdir(SESS_DIR):
             if not fn.endswith(".json"):
@@ -556,38 +560,30 @@ def _candidatos_imagen(excluir=None):
             except Exception:
                 continue
             em = d.get("email")
-            if em and em not in excluir and em not in out and _img_disponible(em):
-                out.append(em)
+            if not em or em in excluir or em in out or not _img_disponible(em):
+                continue
+            # solo si ya esta en memoria o acabamos de tenerla fresca en disco
+            with _mem_lock:
+                if em in _mem_sess and _mem_sess[em].fresca():
+                    out.append(em)
     except FileNotFoundError:
         pass
-    # BD mas nuevas primero (mas chance de cupo intacto)
-    c = _db()
-    try:
-        rows = c.execute(
-            "SELECT email FROM cuentas WHERE estado='lista' AND access_token IS NOT NULL "
-            "AND access_token!='' ORDER BY ts_registro DESC LIMIT 30"
-        ).fetchall()
-    finally:
-        c.close()
-    for row in rows:
-        em = row["email"]
-        if em not in excluir and em not in out and _img_disponible(em):
-            out.append(em)
     return out
 
 
 def _sesion_para_imagen(excluir=None, allow_login=False):
-    """Toma sesion con cupo de imagen; calienta on-demand desde AT si hace falta."""
-    for email in _candidatos_imagen(excluir):
-        try:
-            return _sesion_lista(email, allow_login=False)
-        except Exception as e:
-            _log(f"img skip {email}: {str(e)[:80]}")
-            continue
+    """Solo sesiones YA calientes con cupo. No probea frias (evita CF 524)."""
+    for email in _candidatos_imagen(excluir, solo_calientes=True):
+        with _mem_lock:
+            s = _mem_sess.get(email)
+            if s and s.fresca() and _img_disponible(email):
+                return s
+    # disparar warm en background para la proxima
+    threading.Thread(target=lambda: warm_now(WARM_TARGET), daemon=True).start()
     if allow_login or ALLOW_COLD:
         email = _pick_account()
         return _sesion_lista(email, allow_login=True)
-    raise RuntimeError("sin cuentas con cupo de imagen calientes")
+    raise RuntimeError("sin cuentas calientes con cupo de imagen")
 
 
 # --------------------------------------------------------------- login OTP
