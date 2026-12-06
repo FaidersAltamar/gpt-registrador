@@ -1,327 +1,358 @@
-"""chatgateway.py — Gateway de consumo de IA estilo OpenAI sobre sesiones ChatGPT.
+"""chatgateway.py — Gateway IA estilo OpenAI con sesiones web persistentes.
 
-Expuesto via app.py:
-  POST /v1/chat/completions   -> texto e imagen de entrada (vision), texto de salida
-  POST /v1/images/generations -> prompt -> imagen generada (URL)
-  GET  /v1/models             -> modelos virtuales soportados
+Formula probada (de herramientas/refresh_sessions.py y test_definitivo_imagen.py):
+chatgpt.com/backend-api solo acepta conversaciones desde una sesion web que hizo
+el login completo (cookies + fingerprint). Un access_token desnudo da 403
+'Unusual activity'. Por eso el gateway:
 
-Traduce mensajes estilo OpenAI al protocolo interno de chatgpt.com
-(/backend-api/conversation, SSE) usando access_tokens del pool 'lista'.
-Selecciona automaticamente sesion + proxy vivo por peticion; si una sesion
-responde 401/403 se marca 'error' y rota.
+  1. Mantiene una sesion curl_cffi(chrome) POR CUENTA, persistida en
+     /data/gw_sess/<email>.json (cookies + accessToken + ts).
+  2. Si la sesion no existe o expiro (> GW_SESS_TTL_HORAS), hace el flujo
+     completo de login passwordless: csrf -> signin -> OTP via Graph API
+     (refresh_token de la cuenta) -> validate -> /api/auth/session.
+  3. Conversa con esa sesion; 401 => sesion invalidada y re-login.
 
-Extensión: el cuerpo puede incluir "account_email" para fijar una cuenta
-concreta (necesario si se mantiene conversacion con conversation_id).
+Endpoints (montados en app.py):
+  POST /v1/chat/completions    texto + imagenes de entrada (vision), stream opt.
+  POST /v1/images/generations  prompt -> url de imagen
+  GET  /v1/models
 """
 
 import json
+import os
+import re
 import time
 import uuid
 import base64
-import random
 import sqlite3
+import random
 import threading
 import datetime
-import os
 
 import requests
-
-try:
-    from curl_cffi import requests as cffi_requests
-    HAS_CFFI = True
-except ImportError:
-    HAS_CFFI = False
+from curl_cffi import requests as cffi_requests
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "registrador.db")
+SESS_DIR = os.path.join(DATA_DIR, "gw_sess")
 
 CHAT_TIMEOUT = float(os.getenv("GW_CHAT_TIMEOUT", "240"))
-WARMUP = os.getenv("GW_WARMUP", "1") in ("1", "true", "True")
+SESS_TTL_H = float(os.getenv("GW_SESS_TTL_HORAS", "96"))
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0"
 
-_lock = threading.Lock()
-_cycle_idx = 0
-
-MODELS = ["gpt-4o", "gpt-4o-mini", "gpt-4", "gpt-3.5-turbo", "dall-e-3"]
-
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+_log_lock = threading.Lock()
+_build_lock = threading.Lock()
 
 
 def _log(msg):
-    print(f"[gw {datetime.datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+    with _log_lock:
+        print(f"[gw {datetime.datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
 def _db():
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    conn.row_factory = sqlite3.Row
-    return conn
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    c.row_factory = sqlite3.Row
+    return c
 
 
-# ------------------------------------------------------------- pool sesiones
+# --------------------------------------------------------------- pool cuentas
 
-def _pick_session(email=None):
-    """Devuelve (email, access_token). Rotacion round-robin entre 'lista'."""
-    global _cycle_idx
+def _pick_account(email=None):
     c = _db()
     try:
         if email:
-            r = c.execute("SELECT email, access_token FROM cuentas "
-                          "WHERE email=? AND estado='lista'", (email,)).fetchone()
+            r = c.execute("SELECT email FROM cuentas WHERE email=? AND estado='lista'",
+                          (email,)).fetchone()
             if not r:
-                raise ValueError(f"account_email '{email}' no esta en estado 'lista'")
-            return r["email"], r["access_token"]
-        rows = c.execute("SELECT email, access_token FROM cuentas "
-                         "WHERE estado='lista' ORDER BY ts_registro DESC").fetchall()
+                raise ValueError(f"'{email}' no esta 'lista'")
+            return r["email"]
+        r = c.execute("""SELECT email FROM cuentas WHERE estado='lista'
+                         ORDER BY RANDOM() LIMIT 1""").fetchone()
+        if not r:
+            raise RuntimeError("sin sesiones 'lista' disponibles")
+        return r["email"]
     finally:
         c.close()
-    if not rows:
-        raise RuntimeError("sin sesiones 'lista': importa cuentas y espera registros")
-    with _lock:
-        idx = _cycle_idx % len(rows)
-        _cycle_idx += 1
-    return rows[idx]["email"], rows[idx]["access_token"]
 
 
-def _pick_proxy():
+def _creds(email):
+    c = _db()
+    try:
+        r = c.execute("SELECT refresh_token, client_id FROM cuentas WHERE email=?",
+                      (email,)).fetchone()
+        return (r["refresh_token"], r["client_id"]) if r else (None, None)
+    finally:
+        c.close()
+
+
+# --------------------------------------------------------------- sesiones
+
+def _sess_path(email):
+    safe = re.sub(r"[^a-z0-9._@-]", "_", email.lower())
+    return os.path.join(SESS_DIR, f"{safe}.json")
+
+
+class SesionWeb:
+    def __init__(self, email):
+        self.email = email
+        self.at = ""
+        self.ts = 0.0
+        self.proxy_raw = ""      # formato ip:p-u:w de la tabla proxies
+        self.s = None            # curl_cffi Session
+        self.cargar()
+
+    # -------- persistencia
+    def guardar(self):
+        os.makedirs(SESS_DIR, exist_ok=True)
+        data = {"email": self.email, "at": self.at, "ts": self.ts,
+                "proxy_raw": self.proxy_raw,
+                "cookies": self.s.cookies.get_dict()}
+        tmp = _sess_path(self.email) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, _sess_path(self.email))
+
+    def cargar(self):
+        try:
+            with open(_sess_path(self.email), "r", encoding="utf-8") as f:
+                d = json.load(f)
+            self.at = d.get("at", "")
+            self.ts = d.get("ts", 0)
+            self.proxy_raw = d.get("proxy_raw", "")
+        except Exception:
+            pass
+
+    def fresca(self):
+        return bool(self.at) and self.s is not None and \
+            (time.time() - self.ts) < SESS_TTL_H * 3600
+
+    # -------- infraestructura http
+    def cliente(self):
+        if self.s is None:
+            self.s = cffi_requests.Session(impersonate="chrome")
+            purl = _proxy_url(self.proxy_raw)
+            if purl:
+                self.s.proxies = {"http": purl, "https": purl}
+        return self.s
+
+    def restaurar_cookies(self):
+        """Recrea la session curl_cffi y le inyecta las cookies guardadas."""
+        self.cliente()
+        for k, v in (json.load(open(_sess_path(self.email), encoding="utf-8"))
+                     .get("cookies", {})).items():
+            self.s.cookies.set(k, v, domain=".chatgpt.com")
+
+    # -------- login completo (formula refresh_sessions.py)
+    def login(self):
+        rt, cid = _creds(self.email)
+        if not rt:
+            raise RuntimeError(f"{self.email}: sin refresh_token en BD")
+
+        # asignar proxy pegajoso
+        if not self.proxy_raw:
+            self.proxy_raw = _proxy_asignar(self.email)
+
+        # 1) Graph token (lectura de buzón; va directo, sin proxy)
+        gat = requests.post("https://login.live.com/oauth20_token.srf", data={
+            "client_id": cid, "grant_type": "refresh_token",
+            "refresh_token": rt, "scope": "offline_access Mail.Read"},
+            timeout=25).json().get("access_token")
+        if not gat:
+            raise RuntimeError("no se pudo renovar token Graph")
+        GH = {"Authorization": f"Bearer {gat}"}
+
+        # 2) sesión chrome con proxy pegajoso
+        self.s = cffi_requests.Session(impersonate="chrome")
+        purl = _proxy_url(self.proxy_raw)
+        if purl:
+            self.s.proxies = {"http": purl, "https": purl}
+
+        # 3) csrf + signin + trigger OTP
+        csrf = self.s.get("https://chatgpt.com/api/auth/csrf", timeout=20).json()["csrfToken"]
+        au = self.s.post(
+            "https://chatgpt.com/api/auth/signin/openai?prompt=login"
+            "&screen_hint=login_or_signup&login_hint=" + self.email,
+            data={"callbackUrl": "https://chatgpt.com/", "csrfToken": csrf,
+                  "json": "true"}, timeout=25).json()["url"]
+        self.s.get(au, allow_redirects=True, timeout=30)
+        self.s.get("https://auth.openai.com/api/accounts/email-otp/send",
+                   headers={"Referer": "https://auth.openai.com/create-account/password"},
+                   timeout=25)
+        trigger = time.time()
+
+        # 4) leer OTP del buzón
+        cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(trigger - 5))
+        otp = None
+        for _ in range(10):
+            time.sleep(6)
+            for fid in ("inbox", "junkemail"):
+                try:
+                    msgs = requests.get(
+                        f"https://graph.microsoft.com/v1.0/me/mailFolders/{fid}/messages",
+                        params={"$top": 3, "$orderby": "receivedDateTime desc",
+                                "$filter": f"receivedDateTime ge {cutoff}",
+                                "$select": "subject,from,body"},
+                        headers=GH, timeout=20).json().get("value", [])
+                except Exception:
+                    continue
+                for m in msgs:
+                    if "openai" not in m.get("from", {}).get("emailAddress",
+                                                             {}).get("address", "").lower():
+                        continue
+                    txt = re.sub(r"<[^>]+>", " ",
+                                 str(m.get("body", {}).get("content", ""))) + \
+                          " " + (m.get("subject") or "")
+                    mm = re.search(r"(^|[^0-9])([0-9]{6})([^0-9]|$)", txt)
+                    if mm:
+                        otp = mm.group(2)
+                if otp:
+                    break
+            if otp:
+                break
+        if not otp:
+            raise RuntimeError("OTP no llegado en 60s")
+
+        # 5) validar OTP y continuar
+        rv = self.s.post("https://auth.openai.com/api/accounts/email-otp/validate",
+                         json={"code": otp},
+                         headers={"Accept": "application/json",
+                                  "Referer": "https://auth.openai.com/email-verification"},
+                         timeout=30)
+        if rv.status_code != 200:
+            raise RuntimeError(f"validate HTTP {rv.status_code}")
+        try:
+            jv = rv.json()
+        except Exception:
+            jv = {}
+        cont = jv.get("continue_url", "")
+        if cont:
+            try:
+                self.s.get(cont if cont.startswith("http")
+                           else "https://auth.openai.com" + cont,
+                           allow_redirects=True, timeout=30)
+            except Exception:
+                pass
+        time.sleep(2)
+
+        # 6) access token de la sesión
+        at = self.s.get("https://chatgpt.com/api/auth/session",
+                        timeout=30).json().get("accessToken", "")
+        if not at:
+            raise RuntimeError("sesion sin accessToken")
+        self.at = at
+        self.ts = time.time()
+        self.guardar()
+        _log(f"login OK {self.email} (proxy {self.proxy_raw.split(':')[0] if self.proxy_raw else '-'})")
+        return self
+
+
+def _proxy_url(raw):
+    """ip:puerto:user:pass -> http://user:pass@ip:puerto"""
+    if not raw:
+        return None
+    p = raw.replace("socks5://", "").replace("http://", "").strip().split(":")
+    if len(p) >= 4:
+        return f"http://{':'.join(p[2:-1])}:{p[-1]}@{p[0]}:{p[1]}"
+    if len(p) == 2:
+        return f"http://{p[0]}:{p[1]}"
+    return raw
+
+
+def _proxy_asignar(email):
+    """Toma el proxy vivo menos usado y lo deja marcado como de esta cuenta."""
     c = _db()
     try:
         r = c.execute("SELECT proxy FROM proxies WHERE vivo=1 "
                       "ORDER BY usos ASC, RANDOM() LIMIT 1").fetchone()
+        if r:
+            c.execute("UPDATE proxies SET usos=usos+1 WHERE proxy=?", (r["proxy"],))
+            c.commit()
+        return r["proxy"] if r else ""
     finally:
         c.close()
-    if not r:
-        return None
-    partes = r["proxy"].replace("socks5://", "").replace("http://", "").strip().split(":")
-    if len(partes) >= 4:
-        ip, port = partes[0], partes[1]
-        u, w = ":".join(partes[2:-1]), partes[-1]
-        return f"http://{u}:{w}@{ip}:{port}"
-    if len(partes) == 2:
-        return f"http://{partes[0]}:{partes[1]}"
-    return r["proxy"]
 
 
-def _marcar_proxy_url(purl, ok):
-    if not purl:
-        return
-    c = _db()
+def _sesion_lista(email):
+    """Devuelve SesionWeb lista para conversar (cache disco o login)."""
+    with _build_lock:
+        s = SesionWeb(email)
+        if s.fresca():
+            try:
+                s.restaurar_cookies()
+                return s
+            except Exception:
+                pass
+        s.login()
+        return s
+
+
+def _invalidar(email, motivo):
     try:
-        bare = purl.split("@")[-1]  # ip:port (aprox) — no crítico si no matchea
-        if ok:
-            c.execute("UPDATE proxies SET usos=usos+1 WHERE vivo=1 AND proxy LIKE ?",
-                      (f"%{bare}%",))
-        else:
-            c.execute("UPDATE proxies SET vivo=0, ultimo_error='gw-fallo' "
-                      "WHERE vivo=1 AND proxy LIKE ?", (f"%{bare}%",))
-        c.commit()
-    finally:
-        c.close()
-
-
-def _marcar_sesion_mala(email, motivo):
+        os.remove(_sess_path(email))
+    except OSError:
+        pass
     c = _db()
     try:
         c.execute("UPDATE cuentas SET estado='error', detalle=?, ts_actualizacion=? "
                   "WHERE email=? AND estado='lista'",
-                  (motivo[:300], datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                   email))
+                  (motivo[:300],
+                   datetime.datetime.now(datetime.timezone.utc).isoformat(), email))
         c.commit()
     finally:
         c.close()
+    _log(f"sesion invalidada {email}: {motivo[:80]}")
 
 
-# ------------------------------------------------------------- clientes http
+# --------------------------------------------------------------- imagenes in
 
-_SESSION_CACHE = {}          # email -> cffi session con cookies persistentes
-_CACHE_LOCK = threading.Lock()
-
-
-class _Cli:
-    """Cliente HTTP sobre curl_cffi (fingerprint Chrome) con cookies persistentes
-    por cuenta. Es la formula probada contra 'Unusual activity':
-    la misma sesion que auto hiso el login es la que habla con backend-api."""
-
-    def __init__(self, proxy, email=None):
-        self.proxy = proxy
-        self.email = email
-        self.mode = "cffi" if HAS_CFFI else "requests"
-        self.s = self._nueva()
-
-    def _nueva(self):
-        if HAS_CFFI:
-            s = cffi_requests.Session(impersonate="chrome")
-        else:
-            s = requests.Session()
-            s.headers.update({"User-Agent": UA})
-        if self.proxy:
-            s.proxies = {"http": self.proxy, "https": self.proxy}
-        return s
-
-    @property
-    def s(self):
-        return self._s
-
-    @s.setter
-    def s(self, val):
-        self._s = val
-
-    def get(self, url, **kw):
-        kw.setdefault("timeout", CHAT_TIMEOUT)
-        return self._s.get(url, **kw)
-
-    def post(self, url, **kw):
-        kw.setdefault("timeout", CHAT_TIMEOUT)
-        return self._s.post(url, **kw)
-
-    def put(self, url, **kw):
-        kw.setdefault("timeout", CHAT_TIMEOUT)
-        return self._s.put(url, **kw)
-
-    def upgrade_if_cf(self, resp):
-        """Con curl_cffi primario apenas hay CF challenge; si ocurre, sesion nueva."""
-        if resp.status_code != 403 or self.mode != "cffi":
-            return resp
-        self._s = self._nueva()
-        return None  # senal para reintentar
-
-
-# ------------------------------------------------------------ imagenes
-
-def _png_size(b):
-    if len(b) > 24 and b[:8] == b"\x89PNG\r\n\x1a\n":
-        import struct
-        w, h = struct.unpack(">II", b[16:24])
-        return w, h
-    return None
-
-
-def _jpeg_size(b):
-    if len(b) > 4 or b[:2] != b"\xff\xd8":
-        i = 2
-        while i + 9 < len(b):
-            if b[i] != 0xFF:
-                i += 1
-                continue
-            marker = b[i + 1]
-            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
-                import struct
-                h, w = struct.unpack(">HH", b[i + 5:i + 9])
-                return w, h
-            seg = int.from_bytes(b[i + 2:i + 4], "big") if i + 4 <= len(b) else 0
-            i += 2 + max(seg, 2)
-    return None
-
-
-def _dims(b):
-    return _png_size(b) or _jpeg_size(b) or (1024, 1024)
-
-
-def _to_data_uri(src, cli):
-    """URL http(s) o data:; devuelve (data_uri, bytes)."""
+def _to_data_uri(src, s):
     if src.startswith("data:"):
-        head, _, b64 = src.partition(",")
-        raw = base64.b64decode(b64)
-        return src, raw
-    r = cli.get(src)
+        return src
+    r = s.get(src, timeout=30)
     if r.status_code != 200:
-        raise RuntimeError(f"descarga imagen {src[:60]} HTTP {r.status_code}")
-    raw = r.content
+        raise RuntimeError(f"descarga imagen HTTP {r.status_code}")
     mime = r.headers.get("content-type", "image/png").split(";")[0]
-    return f"data:{mime};base64,{base64.b64encode(raw).decode()}", raw
+    return f"data:{mime};base64,{base64.b64encode(r.content).decode()}"
 
-
-def _upload_image(cli, at, fname, raw):
-    """Sube imagen al file-service de ChatGPT y devuelve asset pointer dict."""
-    dims = _dims(raw)
-    size = len(raw)
-    r = cli.post(
-        "https://chatgpt.com/backend-api/files",
-        json={"file_name": fname, "file_size": size, "usecase": "context"},
-        headers=_hdr(at, json_body=True),
-    )
-    if r.status_code != 200:
-        raise RuntimeError(f"/files HTTP {r.status_code}: {r.text[:150]}")
-    info = r.json()
-    file_id, upload_url = info["file_id"], info["upload_url"]
-    pu = cli.put(upload_url, data=raw,
-                 headers={"Content-Type": "application/octet-stream",
-                          "x-ms-blob-type": "BlockBlob"})
-    if pu.status_code not in (200, 201):
-        raise RuntimeError(f"PUT upload HTTP {pu.status_code}")
-    return {
-        "content_type": "image_asset_pointer",
-        "asset_pointer": f"file-service://{file_id}",
-        "size_bytes": size,
-        "width": dims[0], "height": dims[1],
-    }
-
-
-def _hdr(at, json_body=False, stream=False):
-    h = {
-        "Authorization": f"Bearer {at}",
-        "User-Agent": UA,
-        "Referer": "https://chatgpt.com/",
-        "Origin": "https://chatgpt.com",
-        "Accept": "text/event-stream" if stream else "application/json",
-    }
-    if json_body:
-        h["Content-Type"] = "application/json"
-    return h
-
-
-# ------------------------------------------------------------ parsing openai
 
 def _parse_messages(messages):
-    """Extrae (texto_acumulado, [imagenes]) de messages OpenAI."""
     textos, imgs = [], []
     for m in messages or []:
-        role = m.get("role")
-        if role == "system":
-            textos.insert(0, "(instrucciones) " + _plain(m.get("content")))
-        elif role in ("user", "assistant"):
-            textos.append(_plain(m.get("content")))
-        cont = m.get("content")
-        if isinstance(cont, list):
-            for p in cont:
+        c = m.get("content")
+        if m.get("role") == "system":
+            textos.insert(0, "(instrucciones) " + _plain(c))
+        elif m.get("role") in ("user", "assistant"):
+            textos.append(_plain(c))
+        if isinstance(c, list):
+            for p in c:
                 if isinstance(p, dict) and p.get("type") == "image_url":
                     u = (p.get("image_url") or {}).get("url", "")
                     if u:
                         imgs.append(u)
-    return "\n\n".join(textos[-30:]) or "hello", imgs[:4]
+    return "\n\n".join(textos[-30:]) or "hello", imgs[:3]
 
 
-def _plain(content):
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        partes = []
-        for p in content:
-            if isinstance(p, str):
-                partes.append(p)
-            elif isinstance(p, dict) and p.get("type") == "text":
-                partes.append(p.get("text", ""))
-        return "\n".join(partes)
-    return str(content or "")
+def _plain(c):
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "\n".join(p.get("text", "") if isinstance(p, dict) else str(p)
+                         for p in c)
+    return str(c or "")
 
 
-# ------------------------------------------------------------ ciclo chatgpt
+# --------------------------------------------------------------- conversar
 
-def _run_conversation(cli, at, texto, pointers, conversation_id=None):
-    """POST /backend-api/conversation y devuelve generador de eventos SSE dicts."""
-    parts = list(pointers)
-    parts.append(texto)
-    content = parts[0] if (len(parts) == 1 and isinstance(parts[0], str)) else \
-        {"content_type": "multimodal_text", "parts": parts}
-    if isinstance(content, str):
-        content = {"content_type": "text", "parts": [texto]}
+def _conversar(sw, texto, imgs_uris, conversation_id=None):
+    parts = list(imgs_uris) + [texto]
+    if len(parts) == 1:
+        content = {"content_type": "text", "parts": parts}
+    else:
+        content = {"content_type": "multimodal_text", "parts": parts}
     payload = {
         "action": "next",
-        "messages": [{
-            "id": str(uuid.uuid4()),
-            "author": {"role": "user"},
-            "content": content,
-            "metadata": {},
-        }],
+        "messages": [{"id": str(uuid.uuid4()), "author": {"role": "user"},
+                      "content": content, "metadata": {}}],
         "parent_message_id": str(uuid.uuid4()),
         "model": "auto",
         "timezone_offset_min": -300,
@@ -331,257 +362,209 @@ def _run_conversation(cli, at, texto, pointers, conversation_id=None):
     }
     if conversation_id:
         payload["conversation_id"] = conversation_id
-
-    r = cli.post("https://chatgpt.com/backend-api/conversation",
-                 json=payload, headers=_hdr(at, json_body=True, stream=True),
-                 stream=True)
-    if r.status_code == 403:
-        if cli.upgrade_if_cf(r) is None:
-            r = cli.post("https://chatgpt.com/backend-api/conversation",
-                         json=payload, headers=_hdr(at, json_body=True, stream=True),
-                         stream=True)
-    if r.status_code == 401:
-        raise _SesionMala("access_token invalido/expirado (401)")
-    if r.status_code == 429:
-        raise _SesionMala("rate limit 429 en la sesion")
-    if r.status_code != 200:
-        raise RuntimeError(f"conversation HTTP {r.status_code}: {r.text[:200]}")
-    return r
+    return sw.cliente().post(
+        "https://chatgpt.com/backend-api/conversation", json=payload,
+        headers={"Accept": "text/event-stream", "Referer": "https://chatgpt.com/",
+                 "Origin": "https://chatgpt.com",
+                 "Authorization": f"Bearer {sw.at}"},
+        stream=True, timeout=CHAT_TIMEOUT)
 
 
-class _SesionMala(Exception):
-    pass
-
-
-def _iter_events(resp):
-    """Itera eventos SSE -> (tipo, data_dict)."""
+def _iter_ev(resp):
     for raw in resp.iter_lines(decode_unicode=True):
         if not raw or not raw.startswith("data: "):
             continue
-        dato = raw[6:]
-        if dato == "[DONE]":
+        d = raw[6:]
+        if d == "[DONE]":
             break
         try:
-            ev = json.loads(dato)
+            ev = json.loads(d)
         except Exception:
             continue
         if ev.get("error"):
             yield "error", ev["error"]
             continue
-        yield "evento", ev
+        yield "ev", ev
 
 
-def _extract(ev):
-    """De un evento devuelve (cumulado_texto, imagenes_ptrs, attachments, terminado)."""
+def _extraer(ev):
     msg = ev.get("message") or {}
     if msg.get("author", {}).get("role") != "assistant":
         return None, [], [], False
     mc = msg.get("content") or {}
-    textos, ptrs = [], []
+    txt, ptrs, urls = [], [], []
     for p in mc.get("parts", []):
         if isinstance(p, str):
-            textos.append(p)
+            txt.append(p)
         elif isinstance(p, dict) and p.get("content_type") == "image_asset_pointer":
             ptrs.append(p)
-    cumulado = "".join(textos) if mc.get("content_type") == "text" else \
-        "\n".join(t for t in textos if t)
     atts = (msg.get("metadata") or {}).get("attachments") or []
-    fin = msg.get("status") == "finished_successfully" or msg.get("end_turn") is True
-    return cumulado, ptrs, atts, fin
+    for a in atts:
+        if a.get("url"):
+            urls.append(a["url"])
+    cum = "".join(txt)
+    fin = msg.get("status") == "finished_successfully"
+    return cum, ptrs, urls, fin
 
 
-# ------------------------------------------------------------ handlers
+# --------------------------------------------------------------- handlers
 
 def models():
-    return {"object": "list", "data": [
-        {"id": m, "object": "model", "owned_by": "gpt-gateway"} for m in MODELS]}
+    ids = ["gpt-4o", "gpt-4o-mini", "gpt-4", "gpt-3.5-turbo", "dall-e-3"]
+    return {"object": "list",
+            "data": [{"id": i, "object": "model", "owned_by": "gpt-gateway"}
+                     for i in ids]}
 
 
 def chat(body: dict):
-    """POST /v1/chat/completions. Devuelve JSON OpenAI o StreamingResponse-like dict."""
+    from fastapi import HTTPException
     stream = bool(body.get("stream"))
     email_req = body.get("account_email")
-    conversation_id = body.get("conversation_id")
+    conv_prev = body.get("conversation_id")
     texto, imgs_urls = _parse_messages(body.get("messages"))
 
-    intentos = 0
-    ultimo_error = None
-    while intentos < 3:
-        intentos += 1
-        email, at = _pick_session(email_req)
-        proxy = _pick_proxy()
-        cli = _Cli(proxy, email=email)
+    ultimo = None
+    for intento in range(3):
         try:
-            if WARMUP:
-                try:
-                    w = cli.get("https://chatgpt.com/")
-                    if w.status_code == 403:
-                        cli.upgrade_if_cf(w)
-                    cli.get("https://chatgpt.com/backend-api/me",
-                            headers=_hdr(at))
-                except Exception:
-                    pass
-
-            # subir imagenes si hay
-            pointers = []
-            for i, src in enumerate(imgs_urls):
-                uri, raw = _to_data_uri(src, cli)
-                fn = f"img{i}_{int(time.time())}.png"
-                pointers.append(_upload_image(cli, at, fn, raw))
+            email = _pick_account(email_req)
+            sw = _sesion_lista(email)
+            if not imgs_urls:
+                uris = []
+            else:
+                uris = [_to_data_uri(u, sw.cliente()) for u in imgs_urls]
+            r = _conversar(sw, texto, uris, conv_prev)
+            if r.status_code == 401:
+                _invalidar(email, "401 en conversation")
+                ultimo = "401 sesion"
+                continue
+            if r.status_code == 403:
+                _invalidar(email, f"403 conversation: {r.text[:120]}")
+                ultimo = "403 conversation"
+                continue
+            if r.status_code == 429:
+                ultimo = "429 rate limit"
+                time.sleep(8)
+                continue
+            if r.status_code != 200:
+                ultimo = f"HTTP {r.status_code}: {r.text[:150]}"
+                continue
 
             if stream:
-                return _chat_stream(cli, at, email, texto, pointers, conversation_id)
-
-            r = _run_conversation(cli, at, texto, pointers, conversation_id)
-            prev, imagenes, atts = "", [], []
-            started = time.time()
-            conv_out = None
-            for tipo, ev in _iter_events(r):
-                if tipo == "error":
-                    raise RuntimeError(f"chatgpt error: {json.dumps(ev)[:200]}")
-                conv_out = ev.get("conversation_id") or conv_out
-                cum, ptrs, atts_ev, fin = _extract(ev)
-                if cum is not None and len(cum) > len(prev):
-                    prev = cum
-                if atts_ev:
-                    atts = atts_ev
-                if ptrs:
-                    imagenes = ptrs
-                if fin and (prev or imagenes):
-                    break
-                if time.time() - started > CHAT_TIMEOUT:
-                    break
-
-            _marcar_proxy_url(proxy, True)
-            contenido = prev
-            for a in atts:
-                u = a.get("url")
-                if u:
-                    contenido += f"\n\n![imagen]({u})"
-            for p in imagenes:
-                ap = p.get("asset_pointer", "")
-                if ap.startswith("sediment://"):
-                    fid = ap.split("//")[-1]
-                    contenido += f"\n\n![imagen](https://files.oaiusercontent.com/file-{fid})"
-            return {
-                "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
-                "object": "chat.completion",
-                "created": int(time.time()),
-                "model": body.get("model", "gpt-4o"),
-                "conversation_id": conv_out,
-                "account_email": email,
-                "choices": [{"index": 0,
-                             "message": {"role": "assistant", "content": contenido},
-                             "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-            }
-        except _SesionMala as e:
-            _marcar_sesion_mala(email, str(e))
-            ultimo_error = str(e)
-            _log(f"{email} sesion mala: {e}; rotando")
-            if email_req:
+                return _stream(r, sw.email)
+            return _acumular(r, sw.email)
+        except RuntimeError as e:
+            ultimo = str(e)
+            _log(f"intento {intento+1} fallo: {ultimo[:140]}")
+            if "OTP" in ultimo or "Graph" in ultimo:
                 break
-            continue
         except Exception as e:
-            _marcar_proxy_url(proxy, False)
-            ultimo_error = f"{type(e).__name__}: {e}"
-            _log(f"intento {intentos} fallo: {ultimo_error[:160]}")
+            ultimo = f"{type(e).__name__}: {e}"
+            _log(f"intento {intento+1} fallo: {ultimo[:140]}")
+    raise HTTPException(502, f"gateway: {ultimo or 'sin sesiones'}")
+
+
+def _acumular(resp, email):
     from fastapi import HTTPException
-    raise HTTPException(502, f"gateway: {ultimo_error or 'sin sesiones'}")
+    prev, urls, conv_out, t0 = "", [], None, time.time()
+    for tipo, ev in _iter_ev(resp):
+        if tipo == "error":
+            raise HTTPException(502, f"chatgpt: {json.dumps(ev)[:180]}")
+        conv_out = ev.get("conversation_id") or conv_out
+        cum, ptrs, urls_ev, fin = _extraer(ev)
+        if cum and len(cum) > len(prev):
+            prev = cum
+        urls.extend(u for u in urls_ev if u not in urls)
+        if fin and (prev or urls):
+            break
+        if time.time() - t0 > CHAT_TIMEOUT:
+            break
+    contenido = prev + "".join(f"\n\n![imagen]({u})" for u in urls)
+    return {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": "gpt-4o",
+        "conversation_id": conv_out,
+        "account_email": email,
+        "choices": [{"index": 0,
+                     "message": {"role": "assistant", "content": contenido},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }
 
 
-def _chat_stream(cli, at, email, texto, pointers, conversation_id):
-    """Devuelve StreamingResponse en formato chunk OpenAI."""
+def _stream(resp, email):
     from fastapi.responses import StreamingResponse
     rid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
 
     def gen():
+        prev, t0 = "", time.time()
         try:
-            r = _run_conversation(cli, at, texto, pointers, conversation_id)
-            prev = ""
-            started = time.time()
-            for tipo, ev in _iter_events(r):
+            for tipo, ev in _iter_ev(resp):
                 if tipo == "error":
                     break
-                cum, ptrs, atts, fin = _extract(ev)
+                cum, _, _, fin = _extraer(ev)
                 if cum and len(cum) > len(prev):
                     delta = cum[len(prev):]
                     prev = cum
                     yield "data: " + json.dumps({
                         "id": rid, "object": "chat.completion.chunk",
                         "created": created, "model": "gpt-4o",
-                        "choices": [{"index": 0,
-                                     "delta": {"content": delta},
-                                     "finish_reason": None}]
-                    }) + "\n\n"
-                if fin and (prev or atts):
+                        "choices": [{"index": 0, "delta": {"content": delta},
+                                     "finish_reason": None}]}) + "\n\n"
+                if fin and prev:
                     break
-                if time.time() - started > CHAT_TIMEOUT:
+                if time.time() - t0 > CHAT_TIMEOUT:
                     break
             yield "data: " + json.dumps({
-                "id": rid, "object": "chat.completion.chunk",
-                "created": created, "model": "gpt-4o",
+                "id": rid, "object": "chat.completion.chunk", "created": created,
+                "model": "gpt-4o",
                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
             }) + "\n\n"
             yield "data: [DONE]\n\n"
         except Exception as e:
-            yield "data: " + json.dumps({
-                "error": {"message": str(e)[:200]}}) + "\n\n"
+            yield f"data: {json.dumps({'error': {'message': str(e)[:180]}})}\n\n"
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
 def images_generations(body: dict):
-    """POST /v1/images/generations {prompt} -> {data:[{url}]}."""
+    from fastapi import HTTPException
     prompt = (body.get("prompt") or "").strip()
     if not prompt:
-        from fastapi import HTTPException
         raise HTTPException(400, "prompt requerido")
-    intentos, ultimo = 0, None
-    while intentos < 3:
-        intentos += 1
-        email, at = _pick_session()
-        proxy = _pick_proxy()
-        cli = _Cli(proxy, email=email)
-        try:
-            if WARMUP:
-                try:
-                    w = cli.get("https://chatgpt.com/")
-                    if w.status_code == 403:
-                        cli.upgrade_if_cf(w)
-                    cli.get("https://chatgpt.com/backend-api/me", headers=_hdr(at))
-                except Exception:
-                    pass
-            r = _run_conversation(
-                cli, at,
-                f"Please generate one image: {prompt}", [])
-            urls, prev = [], ""
-            started = time.time()
-            for tipo, ev in _iter_events(r):
-                if tipo == "error":
-                    raise RuntimeError(json.dumps(ev)[:200])
-                cum, ptrs, atts, fin = _extract(ev)
-                if cum and len(cum) > len(prev):
-                    prev = cum
-                for a in atts:
-                    if a.get("url") and a["url"] not in urls:
-                        urls.append(a["url"])
-                if fin and urls:
+    n = int(body.get("n", 1))
+    urls, ultimo = [], None
+    for _ in range(max(1, n)):
+        for intento in range(2):
+            try:
+                email = _pick_account()
+                sw = _sesion_lista(email)
+                r = _conversar(sw, f"Please generate one image: {prompt}", [])
+                if r.status_code in (401, 403):
+                    _invalidar(email, f"{r.status_code} images")
+                    continue
+                if r.status_code != 200:
+                    ultimo = f"HTTP {r.status_code}"
+                    continue
+                prev, t0 = "", time.time()
+                for tipo, ev in _iter_ev(r):
+                    if tipo == "error":
+                        raise RuntimeError(json.dumps(ev)[:160])
+                    cum, _, urls_ev, fin = _extraer(ev)
+                    if cum and len(cum) > len(prev):
+                        prev = cum
+                    urls.extend(u for u in urls_ev if u not in urls)
+                    if fin and urls:
+                        break
+                    if time.time() - t0 > CHAT_TIMEOUT:
+                        break
+                if urls:
                     break
-                if time.time() - started > CHAT_TIMEOUT:
-                    break
-            _marcar_proxy_url(proxy, True)
-            if not urls:
-                ultimo = prev[:200] or "sin url de imagen en la respuesta"
-                continue
-            return {"created": int(time.time()), "data": [{"url": u} for u in urls]}
-        except _SesionMala as e:
-            _marcar_sesion_mala(email, str(e))
-            ultimo = str(e)
-            continue
-        except Exception as e:
-            _marcar_proxy_url(proxy, False)
-            ultimo = f"{type(e).__name__}: {e}"
-    from fastapi import HTTPException
-    raise HTTPException(502, f"images: {ultimo or 'sin sesiones'}")
+                ultimo = prev[:160] or "sin imagen en respuesta"
+            except Exception as e:
+                ultimo = f"{type(e).__name__}: {e}"
+    if not urls:
+        raise HTTPException(502, f"images: {ultimo or 'sin resultado'}")
+    return {"created": int(time.time()), "data": [{"url": u} for u in urls]}
