@@ -670,8 +670,8 @@ def _invalidar(email, motivo):
 
 # --------------------------------------------------------------- warmer
 
-def warm_now(n=None):
-    """Calienta sesiones. Primero AT vivos; si faltan, OTP re-login (background OK)."""
+def warm_now(n=None, allow_otp=True):
+    """Calienta sesiones. Primero AT vivos; OTP solo si allow_otp (background)."""
     global _warm_busy
     n = n or WARM_TARGET
     with _warm_lock:
@@ -679,7 +679,7 @@ def warm_now(n=None):
             return status_snapshot()
         _warm_busy = True
     try:
-        # limpiar memoria con AT muerto
+        # limpiar memoria con AT muerto (rapido)
         for s in list(_sesiones_calientes()):
             if not s.probe_ok():
                 _invalidar(s.email, "401 warm re-probe")
@@ -716,8 +716,8 @@ def warm_now(n=None):
                     _invalidar(email, "401 warm probe")
             except Exception as e:
                 _log(f"warm skip {email}: {str(e)[:100]}")
-        # pase 2: OTP re-login de las mas nuevas sin sesion caliente
-        if warmed < need:
+        # pase 2: OTP solo en background (NUNCA en request /v1)
+        if allow_otp and warmed < need:
             for row in rows:
                 if warmed >= need:
                     break
@@ -1304,14 +1304,12 @@ def images_generations(body: dict):
     prompt = (body.get("prompt") or "").strip()
     if not prompt:
         raise HTTPException(400, "prompt requerido")
-    # warm sync corto (solo ATs vivos, sin OTP)
-    try:
-        warm_now(min(3, WARM_TARGET))
-    except Exception:
-        pass
+    # NUNCA OTP aqui (provoca CF 524). Solo memoria ya caliente.
     cands = _candidatos_imagen(solo_calientes=True)
     if not cands:
-        threading.Thread(target=lambda: warm_now(WARM_TARGET), daemon=True).start()
+        threading.Thread(
+            target=lambda: warm_now(WARM_TARGET, allow_otp=True), daemon=True
+        ).start()
         raise HTTPException(
             503,
             "sin cuentas calientes con cupo de imagen; calentando en background. "
