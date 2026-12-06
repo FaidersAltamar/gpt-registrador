@@ -350,6 +350,7 @@ def _invalidar(email, motivo):
 # --------------------------------------------------------------- warmer
 
 def _prefetch_loop():
+    backoff = 20
     while True:
         try:
             with _mem_lock:
@@ -359,12 +360,15 @@ def _prefetch_loop():
                 try:
                     _log(f"warm: preparando sesion {email}")
                     _sesion_lista(email)
+                    backoff = 20       # exito: resetear backoff
                 except Exception as e:
                     _log(f"warm fallo {email}: {str(e)[:100]}")
-                    time.sleep(15)
+                    backoff = min(backoff * 2, 600)   # hasta 10 min de pausa
+                    time.sleep(backoff)
+                    continue
         except Exception:
             pass
-        time.sleep(20)
+        time.sleep(backoff)
 
 
 def arrancar_en_hilo():
