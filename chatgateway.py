@@ -1015,39 +1015,95 @@ def _extraer(ev):
     return cum, ptrs, urls, fin
 
 
-def _download_ptr(S, headers, ptr):
-    ap = ptr.get("asset_pointer") or ""
-    # saltar upload pointers (sediment del input)
-    if ap.startswith("sediment://"):
+def _ptr_file_id(ap: str) -> str:
+    """Extrae file_id de sediment:// / file-service:// / URL cruda."""
+    ap = (ap or "").strip()
+    if not ap:
+        return ""
+    if "://" in ap:
+        ap = ap.split("://", 1)[-1]
+    # a veces viene path extra
+    ap = ap.split("?", 1)[0].strip("/")
+    if ap.startswith("files/"):
+        ap = ap.split("/", 1)[-1]
+    return ap
+
+
+def _fetch_download_url(S, headers, fid: str, conversation_id: str = None):
+    """Resuelve download_url firmado (sediment / file-service)."""
+    if not fid:
         return None
-    fid = ap.split("//")[-1]
-    if not fid or fid.startswith("file-") is False and "file-" not in ap:
-        # file-service://file-xxx
-        if "file-" in ap:
-            fid = "file-" + ap.split("file-")[-1]
-        else:
-            return None
-    rr = S.get(f"https://chatgpt.com/backend-api/files/{fid}/download",
-               headers=headers, timeout=60)
-    if rr.status_code == 200 and rr.content[:2] in (b"\xff\xd8", b"\x89P"):
-        return rr.content
-    if rr.status_code == 200:
+    qs = "inline=false"
+    if conversation_id:
+        qs += f"&conversation_id={conversation_id}"
+    urls = [
+        f"https://chatgpt.com/backend-api/files/download/{fid}?{qs}",
+        f"https://chatgpt.com/backend-api/files/{fid}/download",
+    ]
+    for url in urls:
+        try:
+            rr = S.get(url, headers=headers, timeout=45)
+        except Exception:
+            continue
+        if rr.status_code != 200:
+            continue
+        if rr.content[:2] in (b"\xff\xd8", b"\x89P"):
+            return ("bytes", rr.content)
         try:
             j = rr.json()
-            du = j.get("download_url") or j.get("url")
-            if du:
-                img = S.get(du, headers={"Authorization": headers.get("Authorization", "")},
-                            timeout=90)
-                if img.status_code == 200 and len(img.content) > 2000:
-                    return img.content
         except Exception:
-            pass
-    # estuary
-    if "estuary" in ap or ap.startswith("http"):
-        img = S.get(ap if ap.startswith("http") else f"https://chatgpt.com/{ap}",
-                    headers=headers, timeout=90)
-        if img.status_code == 200 and len(img.content) > 2000:
-            return img.content
+            continue
+        du = j.get("download_url") or j.get("url") or j.get("downloadUrl")
+        if du:
+            return ("url", du)
+    return None
+
+
+def _download_bytes(S, headers, url: str):
+    """Descarga bytes de imagen; estuary exige Authorization."""
+    auth = {
+        "Authorization": headers.get("Authorization", ""),
+        "User-Agent": headers.get("User-Agent") or UA,
+        "Referer": "https://chatgpt.com/",
+        "Origin": "https://chatgpt.com",
+    }
+    # ChatGPT-Account-Id si está
+    for k, v in (headers or {}).items():
+        if k.lower() in ("chatgpt-account-id", "oai-device-id", "cookie"):
+            auth[k] = v
+    try:
+        img = S.get(url, headers=auth, timeout=90)
+    except Exception:
+        return None
+    if img.status_code == 200 and len(img.content) > 500:
+        return img.content
+    return None
+
+
+def _download_ptr(S, headers, ptr, conversation_id=None):
+    """Materializa asset_pointer (sediment:// o file-service://) a bytes PNG/JPEG."""
+    ap = ptr.get("asset_pointer") or ""
+    if not ap:
+        return None
+    if ap.startswith("http://") or ap.startswith("https://"):
+        return _download_bytes(S, headers, ap)
+
+    fid = _ptr_file_id(ap)
+    if not fid:
+        return None
+
+    got = _fetch_download_url(S, headers, fid, conversation_id)
+    if not got:
+        return None
+    kind, val = got
+    if kind == "bytes":
+        return val
+    blob = _download_bytes(S, headers, val)
+    if blob and blob[:2] in (b"\xff\xd8", b"\x89P"):
+        return blob
+    # algunos estuary devuelven PNG sin magic estricto al inicio (BOM raro)
+    if blob and len(blob) > 2000:
+        return blob
     return None
 
 
@@ -1056,22 +1112,30 @@ def _parse_response(S, headers, r, wait_images=True):
     if isinstance(body, bytes):
         body = body.decode("utf-8", errors="replace")
     prev, urls, ptrs, conv = "", [], [], None
+    # Con wait_images no cortar en el primer finished: la imagen llega
+    # DESPUES en mensajes tool (sediment://). Consumir todo el SSE.
     for tipo, ev in _iter_ev_text(body):
         if tipo == "error":
             raise RuntimeError(json.dumps(ev)[:180])
         conv = ev.get("conversation_id") or conv
         msg = ev.get("message") or {}
+        conv = (msg.get("metadata") or {}).get("conversation_id") or conv
         conv = msg.get("conversation_id") or conv
         cum, ptrs_ev, urls_ev, fin = _extraer(ev)
         if cum and len(cum) > len(prev):
             prev = cum
         for p in ptrs_ev:
-            if p not in ptrs:
+            # dedupe por asset_pointer
+            ap = (p.get("asset_pointer") if isinstance(p, dict) else None) or id(p)
+            if not any(
+                (isinstance(x, dict) and x.get("asset_pointer") == ap) or x is p
+                for x in ptrs
+            ):
                 ptrs.append(p)
         for u in urls_ev:
             if u not in urls:
                 urls.append(u)
-        if fin and (prev or ptrs or urls):
+        if not wait_images and fin and (prev or ptrs or urls):
             break
 
     # cupo free: no pollar 60s en vano (provoca CF 524)
@@ -1097,7 +1161,11 @@ def _parse_response(S, headers, r, wait_images=True):
                 if cum and len(cum) > len(prev):
                     prev = cum
                 for p in ptrs_ev:
-                    if p not in ptrs:
+                    ap = (p.get("asset_pointer") if isinstance(p, dict) else None) or id(p)
+                    if not any(
+                        (isinstance(x, dict) and x.get("asset_pointer") == ap) or x is p
+                        for x in ptrs
+                    ):
                         ptrs.append(p)
                 for u in urls_ev:
                     if u not in urls:
@@ -1110,12 +1178,15 @@ def _parse_response(S, headers, r, wait_images=True):
     if _es_cupo_imagen(prev) and not ptrs and not urls:
         return prev, [], conv
 
-    # materializar pointers a data-uri / url
+    # materializar pointers a data-uri
     for p in ptrs:
-        blob = _download_ptr(S, headers, p)
+        blob = _download_ptr(S, headers, p, conversation_id=conv)
         if blob:
             mime = "image/png" if blob[:2] == b"\x89P" else "image/jpeg"
             urls.append(f"data:{mime};base64,{base64.b64encode(blob).decode()}")
+        else:
+            ap = (p.get("asset_pointer") if isinstance(p, dict) else "") or ""
+            _log(f"download_ptr fallo: {ap[:70]} conv={conv}")
     return prev, urls, conv
 
 

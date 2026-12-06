@@ -19,8 +19,10 @@ except Exception:  # pragma: no cover
     cffi = None
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-IMPERSONATE = "chrome124"
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+# chrome131 si el curl_cffi del contenedor lo soporta; fallback a 124
+IMPERSONATE = "chrome131"
+IMPERSONATE_FALLBACKS = ("chrome131", "chrome124", "chrome120")
 
 
 def _proxy_url(raw: Optional[str]) -> Optional[str]:
@@ -46,7 +48,14 @@ def _cffi_session(proxy_raw: Optional[str] = None):
     purl = _proxy_url(proxy_raw)
     if purl:
         proxies = {"http": purl, "https": purl}
-    return cffi.Session(impersonate=IMPERSONATE, proxies=proxies, timeout=45)
+    last = None
+    for imp in IMPERSONATE_FALLBACKS:
+        try:
+            return cffi.Session(impersonate=imp, proxies=proxies, timeout=45)
+        except Exception as e:
+            last = e
+            continue
+    raise RuntimeError(f"curl_cffi session: {last}")
 
 
 def graph_headers(refresh_token: str, client_id: str) -> dict:
@@ -98,13 +107,14 @@ def wait_otp(GH: dict, trigger: float, timeout_s: int = 100) -> Optional[str]:
     return None
 
 
-def _auth_headers():
+def _auth_headers(referer: str = "https://auth.openai.com/email-verification"):
     return {
         "Accept": "application/json",
         "Content-Type": "application/json",
         "Origin": "https://auth.openai.com",
-        "Referer": "https://auth.openai.com/email-verification",
+        "Referer": referer,
         "User-Agent": UA,
+        "oai-language": "en-US",
     }
 
 
@@ -201,27 +211,61 @@ def _login_once(email: str, GH: dict, proxy_raw: Optional[str],
         raise RuntimeError(f"authorize {r1.status_code}")
 
     time.sleep(random.uniform(1.5, 3.0))
+    # Visitar la página de verificación antes del send (anti validate 403)
+    try:
+        S.get(
+            "https://auth.openai.com/email-verification",
+            headers={
+                "Accept": "text/html,application/xhtml+xml",
+                "User-Agent": UA,
+                "Referer": "https://auth.openai.com/",
+            },
+            timeout=25,
+        )
+    except Exception:
+        pass
+
     send = S.get(
         "https://auth.openai.com/api/accounts/email-otp/send",
-        headers=_auth_headers(),
+        headers=_auth_headers("https://auth.openai.com/email-verification"),
         timeout=30,
     )
     if send.status_code >= 400:
-        raise RuntimeError(f"otp send {send.status_code}")
+        raise RuntimeError(f"otp send {send.status_code}: {send.text[:80]}")
 
     trigger = time.time()
     otp = wait_otp(GH, trigger, timeout_s=100)
     if not otp:
         raise RuntimeError("OTP no recibido")
 
-    val = S.post(
-        "https://auth.openai.com/api/accounts/email-otp/validate",
-        json={"code": otp},
-        headers=_auth_headers(),
-        timeout=30,
-    )
-    if val.status_code != 200:
-        raise RuntimeError(f"validate {val.status_code}")
+    # validate: reintentar 1x con pausa corta (OTP recién llegado / CF)
+    val = None
+    for attempt in range(2):
+        val = S.post(
+            "https://auth.openai.com/api/accounts/email-otp/validate",
+            json={"code": otp},
+            headers=_auth_headers("https://auth.openai.com/email-verification"),
+            timeout=30,
+        )
+        if val.status_code == 200:
+            break
+        # 403 a veces es timing/CSRF de página; refrescar y reintentar mismo OTP
+        if val.status_code == 403 and attempt == 0:
+            try:
+                S.get(
+                    "https://auth.openai.com/email-verification",
+                    headers={"User-Agent": UA, "Accept": "text/html"},
+                    timeout=20,
+                )
+            except Exception:
+                pass
+            time.sleep(1.5)
+            continue
+        break
+    if val is None or val.status_code != 200:
+        code = val.status_code if val is not None else "?"
+        body = (val.text[:120] if val is not None else "")
+        raise RuntimeError(f"validate {code}: {body}")
 
     cont = ""
     try:
