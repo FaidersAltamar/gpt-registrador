@@ -41,7 +41,71 @@ SESS_TTL_H = float(os.getenv("GW_SESS_TTL_HORAS", "96"))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0"
 
 _log_lock = threading.Lock()
+_mem_sess = {}          # email -> SesionWeb con Session viva en memoria
+_mem_lock = threading.Lock()
 _build_lock = threading.Lock()
+
+WARM_TARGET = int(os.getenv("GW_WARM_SESIONES", "3"))
+
+
+def _prefetch_loop():
+    """Mantiene WARM_TARGET sesiones web calientes en background."""
+    while True:
+        try:
+            vivas = [e for e, s in _mem_sess.items() if s.fresca()]
+            faltan = max(0, WARM_TARGET - len(vivas))
+            if faltan:
+                try:
+                    email = _pick_account()
+                except Exception:
+                    time.sleep(60)
+                    continue
+                if email in _mem_sess:
+                    _mem_sess.pop(email, None)
+                try:
+                    _log(f"warm: preparando sesion {email}")
+                    _sesion_lista(email)
+                except Exception as e:
+                    _log(f"warm fallo {email}: {str(e)[:100]}")
+                    time.sleep(20)
+        except Exception:
+            pass
+        time.sleep(30)
+
+
+def arrancar_en_hilo():
+    threading.Thread(target=_prefetch_loop, daemon=True).start()
+
+
+def _sesion_lista(email):
+    """Devuelve SesionWeb viva de memoria o crea/login una nueva."""
+    with _mem_lock:
+        s = _mem_sess.get(email)
+        if s is not None and s.fresca():
+            return s
+    s = SesionWeb(email)
+    if s.at and (time.time() - s.ts) < SESS_TTL_H * 3600:
+        # revival desde disco: reconstituir cliente con cookies
+        s.cliente()
+        try:
+            with open(_sess_path(email), "r", encoding="utf-8") as f:
+                for k, v in json.load(f).get("cookies", {}).items():
+                    s.s.cookies.set(k, v, domain=".chatgpt.com")
+            with _mem_lock:
+                _mem_sess[email] = s
+            return s
+        except Exception:
+            pass
+    with _build_lock:
+        # re-check tras esperar el lock (otro hilo pudo loginearla)
+        with _mem_lock:
+            s2 = _mem_sess.get(email)
+            if s2 is not None and s2.fresca():
+                return s2
+        s.login()
+        with _mem_lock:
+            _mem_sess[email] = s
+        return s
 
 
 def _log(msg):

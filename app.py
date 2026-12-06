@@ -464,6 +464,10 @@ def arranque_loops():
         janitor.arrancar_en_hilo()
     except Exception as e:
         print(f"[startup] janitor no arranco: {e}", flush=True)
+    try:
+        chatgateway.arrancar_en_hilo()
+    except Exception as e:
+        print(f"[startup] gateway warmer no arranco: {e}", flush=True)
 
 
 @app.get("/janitor/status")
